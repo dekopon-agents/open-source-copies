@@ -1,0 +1,20 @@
+module Articles
+  module Feeds
+    module Tag
+      def self.call(tag = nil, number_of_articles: Article::DEFAULT_FEED_PAGINATION_WINDOW_SIZE, page: 1)
+        articles =
+          if tag.present?
+            Article.cached_tagged_with(tag)
+          else
+            Article.all
+          end
+
+        articles
+          .published
+          .limited_column_select
+          .page(page)
+          .per(number_of_articles)
+      end
+    end
+  end
+end

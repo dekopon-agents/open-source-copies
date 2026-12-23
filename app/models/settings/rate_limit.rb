@@ -1,0 +1,90 @@
+module Settings
+  class RateLimit < Base
+    self.table_name = :settings_rate_limits
+
+    setting :agent_session_creation, type: :integer, default: 5
+    # Presigned agent session upload URLs are limited to N per configurable
+    # window (fixed window starting at the first request). 0 disables presign.
+    setting :agent_session_presign, type: :integer, default: 20,
+                                    validates: { numericality: { only_integer: true, greater_than_or_equal_to: 0 } }
+    setting :agent_session_presign_window_seconds,
+            type: :integer, default: 3600,
+            validates: { numericality: { only_integer: true, greater_than: 0 } }
+    setting :ai_image_generation, type: :integer, default: 5
+    # API image endpoints are limited to N requests per configurable window
+    # (fixed window starting at the first request). Setting a limit to 0
+    # disables that endpoint entirely.
+    setting :api_ai_image_generation, type: :integer, default: 3,
+                                      validates: { numericality: { only_integer: true, greater_than_or_equal_to: 0 } }
+    setting :api_ai_image_generation_window_seconds,
+            type: :integer, default: 86_400,
+            validates: { numericality: { only_integer: true, greater_than: 0 } }
+    setting :api_image_upload, type: :integer, default: 10,
+                               validates: { numericality: { only_integer: true, greater_than_or_equal_to: 0 } }
+    setting :api_image_upload_window_seconds,
+            type: :integer, default: 3600,
+            validates: { numericality: { only_integer: true, greater_than: 0 } }
+    setting :article_update, type: :integer, default: 30
+    setting :comment_antispam_creation, type: :integer, default: 1
+    # Explicitly defaults to 7 to accommodate DEV Top 7 Posts
+    setting :mention_creation, type: :integer, default: 7
+    setting :mention_antispam_creation, type: :integer, default: 2
+    setting :mention_hourly_limit, type: :integer, default: 20
+    setting :mention_antispam_hourly_limit, type: :integer, default: 4
+    setting :comment_creation, type: :integer, default: 9
+    setting :email_recipient, type: :integer, default: 5
+    setting :embed_page_creation, type: :integer, default: 5
+    setting :embed_page_update, type: :integer, default: 15
+    setting :feedback_message_creation, type: :integer, default: 5
+    setting :flag_appeal_creation, type: :integer, default: 3
+    setting :follow_count_daily, type: :integer, default: 500
+    setting :image_upload, type: :integer, default: 9
+    setting :listing_creation, type: :integer, default: 1
+    setting :organization_creation, type: :integer, default: 1
+    setting :organization_invitation_daily, type: :integer, default: 3
+    setting :organization_invitation_max_outstanding, type: :integer, default: 10
+    setting :published_article_antispam_creation, type: :integer, default: 1
+    setting :published_article_creation, type: :integer, default: 9
+    setting :reaction_creation, type: :integer, default: 10
+    setting :send_email_confirmation, type: :integer, default: 2
+    setting :spam_trigger_terms, type: :array, default: []
+    # Magnitude of negative net_score a LinkedDomain must reach before new
+    # posts linking to it (from low-score authors) are auto-flagged as spam.
+    setting :linked_domain_spam_score_threshold, type: :integer, default: 2000,
+                                                 validates: { numericality: { only_integer: true, greater_than: 0 } }
+    setting :user_considered_new_days, type: :integer, default: 3
+    setting :user_subscription_creation, type: :integer, default: 3
+    setting :user_update, type: :integer, default: 15
+
+    # Moderation
+    setting :internal_content_description_spec, type: :string
+    setting :expanded_content_advisement_spec, type: :string
+
+    # A helper function to determine if we should consider the user a "new" user.
+    #
+    # @note A "new" user is more likely to start spamming than an "old" user.
+    #
+    # @param user [User, UserDecorator]
+    #
+    # @return [Boolean]
+    def self.user_considered_new?(user:)
+      return true unless user
+      return false unless user_considered_new_days.positive?
+
+      user.created_at.after?(user_considered_new_days.days.ago)
+    end
+
+    # A helper function to determine if text is spammy.
+    #
+    # @param text [String] text to check for "spamminess"
+    #
+    # @return [TrueClass] if this is spammy
+    # @return [FalseClass] if this isn't spammy
+    def self.trigger_spam_for?(text:)
+      return false if spam_trigger_terms.empty?
+
+      regexp = Regexp.new("(#{spam_trigger_terms.map { |term| Regexp.escape(term) }.join('|')})", true)
+      regexp.match?(text)
+    end
+  end
+end

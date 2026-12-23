@@ -1,0 +1,6 @@
+<% preload_tag_colors(@stories) %>
+<%= render_story_cards(@stories, featured: false) %>
+<% if @stories.size > 1 %>
+  <div class="placeholder-div"></div>
+<% end %>
+<div class="single-article-small-pic" id="article-index-hidden-div" style="display:none"></div>

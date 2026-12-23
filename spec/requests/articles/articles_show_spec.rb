@@ -1,0 +1,447 @@
+require "rails_helper"
+
+RSpec.describe "ArticlesShow" do
+  let(:user) { create(:user) }
+  let(:article) do
+    create(:article, user: user, published: true, tag_list: "javascript, html")
+  end
+  let(:doc) { Nokogiri::HTML(response.body) }
+  let(:text) { doc.at('script[type="application/ld+json"]').text }
+  let(:response_json) { JSON.parse(text) }
+
+  describe "GET /:slug (articles)" do
+    it "returns a 200 status and renders tags, posted-on info, and Article JSON-LD", :aggregate_failures do
+      allow(Settings::General).to receive(:logo_png).and_return("logo.png")
+
+      get article.path
+
+      expect(response).to have_http_status(:ok)
+
+      tags = doc.at_css("#article-show-container")["data-article-tags"].split(",")
+      expect(tags).to match_array(%w[javascript html])
+
+      expect(response.body).to include("Posted on")
+      expect(response.body).not_to include("Scheduled for")
+
+      expect(response_json).to include(
+        "@context" => "http://schema.org",
+        "@type" => "Article",
+        "mainEntityOfPage" => {
+          "@type" => "WebPage",
+          "@id" => URL.article(article)
+        },
+        "url" => URL.article(article),
+        "image" => [
+          ApplicationController.helpers.article_social_image_url(article, width: 1080, height: 1080),
+          ApplicationController.helpers.article_social_image_url(article, width: 1280, height: 720),
+          ApplicationController.helpers.article_social_image_url(article, width: 1600, height: 900),
+        ],
+        "publisher" => {
+          "@context" => "http://schema.org",
+          "@type" => "Organization",
+          "name" => Settings::Community.community_name.to_s,
+          "logo" => {
+            "@context" => "http://schema.org",
+            "@type" => "ImageObject",
+            "url" => ApplicationController.helpers.optimized_image_url(Settings::General.logo_png, width: 192,
+                                                                                                   fetch_format: "png"),
+            "width" => "192",
+            "height" => "192"
+          }
+        },
+        "headline" => article.title,
+        "author" => {
+          "@context" => "http://schema.org",
+          "@type" => "Person",
+          "url" => URL.user(user),
+          "name" => user.name
+        },
+        "datePublished" => article.published_timestamp,
+        "dateModified" => article.published_timestamp,
+      )
+    end
+
+    it "renders the proper author-trust meta tag" do
+      user.update_column(:score, 200)
+      get article.path
+      expect(response.body).to include('<meta name="author-trust" content="3">')
+    end
+
+    it "renders DiscussionForumPosting and Comment structured data when article has comments", :aggregate_failures do
+      comment = create(:comment, commentable: article, user: user)
+      article.update_columns(comments_count: 1, displayed_comments_count: 1)
+
+      get article.path
+
+      expect(article.last_comment_at).to be_present
+      expect(response_json["mainEntity"]).to include(
+        "@type" => "DiscussionForumPosting",
+        "@id" => "#article-discussion-#{article.id}",
+        "headline" => article.title,
+        "text" => article.processed_html_final,
+        "author" => {
+          "@type" => "Person",
+          "name" => user.name,
+          "url" => URL.user(user)
+        },
+        "datePublished" => article.published_timestamp,
+        "dateModified" => article.published_timestamp,
+        "url" => URL.article(article),
+      )
+
+      expect(response_json["mainEntity"]["interactionStatistic"]).to include(
+        {
+          "@type" => "InteractionCounter",
+          "interactionType" => "https://schema.org/CommentAction",
+          "userInteractionCount" => 1
+        },
+        {
+          "@type" => "InteractionCounter",
+          "interactionType" => "https://schema.org/LikeAction",
+          "userInteractionCount" => article.public_reactions_count
+        },
+      )
+
+      expect(response_json["mainEntity"]["comment"]).to be_present
+      expect(response_json["mainEntity"]["comment"].first).to include(
+        "@type" => "Comment",
+        "@id" => "#comment-#{comment.id}",
+        "text" => comment.processed_html_final,
+        "author" => {
+          "@type" => "Person",
+          "name" => user.name,
+          "url" => URL.user(user)
+        },
+        "datePublished" => comment.created_at.iso8601,
+        "dateModified" => comment.created_at.iso8601,
+        "url" => URL.comment(comment),
+        "interactionStatistic" => [
+          {
+            "@type" => "InteractionCounter",
+            "interactionType" => "https://schema.org/LikeAction",
+            "userInteractionCount" => comment.public_reactions_count
+          },
+        ],
+      )
+    end
+
+    it "renders nested comment structure for replies without extra parent queries", :aggregate_failures do
+      root_comment = create(:comment, commentable: article, user: user)
+      reply_comment = create(:comment, commentable: article, user: user, ancestry: root_comment.id.to_s)
+      article.update_columns(comments_count: 2, displayed_comments_count: 2)
+      allow(Comments::Tree).to receive(:for_commentable).and_call_original
+
+      get article.path
+
+      expect(Comments::Tree).to have_received(:for_commentable).once
+      expect(response_json["mainEntity"]["comment"]).to be_present
+      root_comment_data = response_json["mainEntity"]["comment"].first
+      expect(root_comment_data["comment"]).to be_present
+      expect(root_comment_data["comment"].first).to include(
+        "@type" => "Comment",
+        "@id" => "#comment-#{reply_comment.id}",
+        "parentItem" => {
+          "@type" => "Comment",
+          "@id" => "#comment-#{root_comment.id}"
+        },
+      )
+    end
+
+    it "uses displayed comment count when it differs from the stored article counter", :aggregate_failures do
+      comment = create(:comment, commentable: article, user: user)
+      comment.update_column(:score, 0)
+      article.update_columns(comments_count: 0, displayed_comments_count: 1)
+
+      get article.path
+
+      expect(response.body).to include('data-comments-count="1"')
+      expect(response.body).to include(%(id="comment-node-#{comment.id}"))
+      expect(response_json.dig("mainEntity", "interactionStatistic")).to include(
+        {
+          "@type" => "InteractionCounter",
+          "interactionType" => "https://schema.org/CommentAction",
+          "userInteractionCount" => 1
+        },
+      )
+    end
+  end
+
+  describe "GET /:username/:slug (scheduled)" do
+    let(:scheduled_article) { create(:article, user: user, published: true, published_at: Date.tomorrow) }
+    let(:query_params) { "?preview=#{scheduled_article.password}" }
+    let(:scheduled_article_path) { scheduled_article.path + query_params }
+
+    it "renders a scheduled article with scheduled-for info and no edit link when given the article password",
+       :aggregate_failures do
+      get scheduled_article_path
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to include(scheduled_article.title, "Scheduled for")
+      expect(response.body).not_to include("Posted on", "Click to edit")
+    end
+
+    it "renders 404 for a scheduled article w/o article password" do
+      expect { get scheduled_article.path }.to raise_error(ActiveRecord::RecordNotFound)
+    end
+  end
+
+  it "renders the proper organization for an article when one is present" do
+    organization = create(:organization)
+    get organization.path
+    expect(response_json).to include(
+      {
+        "@context" => "http://schema.org",
+        "@type" => "Organization",
+        "mainEntityOfPage" => {
+          "@type" => "WebPage",
+          "@id" => URL.organization(organization)
+        },
+        "url" => URL.organization(organization),
+        "image" => organization.profile_image_url_for(length: 320),
+        "name" => organization.name,
+        "description" => organization.summary
+      },
+    )
+  end
+
+  context "when keywords are set" do
+    it "shows keywords" do
+      allow(Settings::General).to receive(:meta_keywords).and_return({ article: "hello, world" })
+      article.update_column(:cached_tag_list, "super sheep")
+      get article.path
+      expect(response.body).to include('<meta name="keywords" content="super sheep, hello, world">')
+    end
+  end
+
+  context "when keywords are not" do
+    it "does not show keywords" do
+      allow(Settings::General).to receive(:meta_keywords).and_return({ article: "" })
+      article.update_column(:cached_tag_list, "super sheep")
+      get article.path
+      expect(response.body).not_to include(
+        '<meta name="keywords" content="super sheep, hello, world">',
+      )
+    end
+  end
+
+  context "when author has spam role" do
+    before do
+      article.user.add_role(:spam)
+    end
+
+    it "renders 404 for anonymous and non-admin signed-in users", :aggregate_failures do
+      expect { get article.path }.to raise_error(ActiveRecord::RecordNotFound)
+
+      sign_in user
+      expect { get article.path }.to raise_error(ActiveRecord::RecordNotFound)
+    end
+
+    it "renders successfully for admins", :aggregate_failures do
+      user.add_role(:admin)
+      sign_in user
+      get article.path
+      expect(response).to be_successful
+      expect(response.body).to include("Spam")
+    end
+  end
+
+  context "when user signed in" do
+    describe "GET /:slug (user)" do
+      it "does not render json ld and renders comment sort button", :aggregate_failures do
+        sign_in user
+        get article.path
+        expect(response.body).not_to include "application/ld+json"
+        expect(response.body).to include "toggle-comments-sort-dropdown"
+      end
+    end
+  end
+
+  context "when user not signed in" do
+    describe "GET /:slug (user)" do
+      it "renders json ld, does not render comment sort button, and skips json ld on internal nav",
+         :aggregate_failures do
+        create(:comment, commentable: article, user: user)
+        article.update_columns(comments_count: 1, displayed_comments_count: 1)
+
+        get article.path
+        expect(response.body).to include "application/ld+json"
+        expect(response.body).not_to include "toggle-comments-sort-dropdown"
+
+        allow(Comments::Tree).to receive(:for_commentable).and_call_original
+        get "#{article.path}?i=i"
+        expect(Comments::Tree).to have_received(:for_commentable).once
+        expect(response.body).not_to include "application/ld+json"
+      end
+    end
+  end
+
+  context "with comments" do
+    let!(:spam_comment) do
+      create(:comment, score: -450, commentable: article, user: user, body_markdown: "Spam comment")
+    end
+
+    before do
+      create(:comment, score: 10, commentable: article, user: user, body_markdown: "Good comment")
+      create(:comment, score: -99, commentable: article, user: user, body_markdown: "Bad comment")
+      create(:comment, score: -10, commentable: article, user: user, body_markdown: "Mediocre comment")
+    end
+
+    context "when user signed in" do
+      before do
+        sign_in user
+      end
+
+      it "shows positive and moderate-negative comments, hides spam comments, and displays filtered count",
+         :aggregate_failures do
+        get article.path
+        expect(response.body).to include(
+          "Good comment",
+          "Bad comment",
+          "<span class=\"js-comments-count\" data-comments-count=\"3\">(3)</span>",
+        )
+        expect(response.body).not_to include("Spam comment", "Comment deleted")
+      end
+
+      it "displays children of a low-quality comment with deleted placeholder and suggests view_full above threshold",
+         :aggregate_failures do
+        create(:comment, score: 0, commentable: article, user: user, parent: spam_comment,
+                         body_markdown: "Child comment")
+        get article.path
+        expect(response.body).to include(
+          "Child comment",
+          "Comment deleted",
+          "<span class=\"js-comments-count\" data-comments-count=\"5\">(5)</span>",
+        )
+
+        article.update_column(:displayed_comments_count, 31)
+        get article.path
+        expect(response.body).to include("View full discussion (31 comments)")
+      end
+    end
+
+    context "when user not signed in" do
+      it "shows positive comments and hides all negative comments", :aggregate_failures do
+        get article.path
+        expect(response.body).to include("Good comment")
+        expect(response.body).not_to include("Bad comment", "Spam comment", "Mediocre comment")
+      end
+
+      it "hides children of a low-quality comment and suggests view_full comments page when above threshold",
+         :aggregate_failures do
+        create(:comment, score: 0, commentable: article, user: user, parent: spam_comment,
+                         body_markdown: "Child comment")
+        article.update_column(:displayed_comments_count, 16)
+        get article.path
+        expect(response.body).not_to include("Child comment")
+        expect(response.body).to include("View full discussion (16 comments)")
+      end
+    end
+  end
+
+  context "when a mid-comments billboard exists" do
+    before do
+      create(:comment, score: 10, commentable: article, user: user, body_markdown: "Good comment")
+    end
+
+    it "renders the billboard only when there are 6 or more root comments", :aggregate_failures do
+      create_list(:comment, 6, commentable: article, user: user)
+      get article.path
+      expect(response.body).not_to include("mid-comments-billboard-container")
+
+      create(:comment, commentable: article, user: user)
+      get article.path
+      expect(response.body).to include("mid-comments-billboard-container")
+    end
+
+    it "renders the billboard only when the first comment has enough children", :aggregate_failures do
+      first_comment = create(:comment, commentable: article, user: user, score: 100)
+      create_list(:comment, 4, commentable: article, user: user, parent: first_comment)
+      create(:comment, commentable: article, user: user, score: 2)
+      get article.path
+      expect(response.body).not_to include("mid-comments-billboard-container")
+
+      create(:comment, commentable: article, user: user, parent: first_comment)
+      get article.path
+      expect(response.body).to include("mid-comments-billboard-container")
+    end
+  end
+
+  context "when below post billboard exists" do
+    it "does not render below threshold and renders primary and secondary slots above long article threshold",
+       :aggregate_failures do
+      article.update_column(:body_markdown, "a" * 888)
+      get article.path
+      expect(response.body).not_to include("body-billboard-container")
+
+      article.update_column(:body_markdown, "a" * 901)
+      get article.path
+      expect(response.body).to include(
+        "body-billboard-container",
+        "/bb/post_body_bottom\"",
+        "/bb/post_body_bottom_secondary\"",
+      )
+    end
+  end
+
+  context "when a billboard placement area is fully cached" do
+    it "loads that placement area from the shared URL and renders secondary placements in shuffle groups",
+       :aggregate_failures do
+      BillboardPlacementAreaConfig.create!(placement_area: "post_comments", fully_cached: true)
+
+      get article.path
+
+      expect(response.body).to include("\"#{billboard_path(placement_area: :post_comments)}\"")
+      article_path = lambda do |area|
+        article_billboard_path(username: article.username, slug: article.slug, placement_area: area)
+      end
+      expect(response.body).not_to include("\"#{article_path.call(:post_comments)}\"")
+      expect(response.body).to include(
+        "\"#{article_path.call(:post_comments_secondary)}\"",
+        "\"#{article_path.call(:post_sidebar)}\"",
+      )
+      expect(response.body.scan("js-bb-shuffle-group").size).to be >= 2
+      %w[post_sidebar post_sidebar_secondary post_comments post_comments_secondary].each do |area|
+        expect(response.body).to include("/bb/#{area}\"")
+      end
+    end
+  end
+
+  context "when rendering series and co-authors" do
+    it "reuses the loaded author for collection.path and queries co-authors only once with narrow columns",
+       :aggregate_failures do
+      collection = create(:collection, :with_articles, user: user, amount: 2)
+      co_author = create(:user)
+      article.update_columns(collection_id: collection.id, co_author_ids: [co_author.id])
+
+      user_queries = []
+      callback = lambda do |_name, _start, _finish, _id, payload|
+        next if payload[:cached] || payload[:name] == "SCHEMA"
+
+        sql = payload[:sql]
+        user_queries << sql if sql.include?('FROM "users"')
+      end
+
+      ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+        get article.path
+      end
+
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to include(collection.path, co_author.path, co_author.name)
+      expect(user_queries.size).to eq(2)
+      expect(user_queries.count { |sql| sql.include?('SELECT "users".*') }).to eq(1)
+      expect(user_queries.count { |sql| sql.include?('SELECT "users"."name", "users"."username"') }).to eq(1)
+    end
+
+    it "still loads the collection owner when an organization collection belongs to another user" do
+      org = create(:organization)
+      other_owner = create(:user)
+      collection = create(:collection, user: other_owner, organization: org)
+      second_article = create(:article, user: other_owner, published: true)
+      Article.where(id: [article.id, second_article.id]).update_all(collection_id: collection.id)
+
+      get article.path
+
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to include(collection.path)
+    end
+  end
+end

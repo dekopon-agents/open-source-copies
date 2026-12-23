@@ -1,0 +1,143 @@
+require "rails_helper"
+
+RSpec.describe "Authenticating with GitHub" do
+  let(:sign_in_link) { "Continue with GitHub" }
+
+  before do
+    omniauth_mock_github_payload
+    allow(Settings::Authentication).to receive(:providers).and_return(Authentication::Providers.available)
+  end
+
+  context "when a user is new" do
+    context "when using valid credentials" do
+      it "creates and remembers a new user, logs in, and redirects to the onboarding", :aggregate_failures do
+        expect do
+          visit sign_up_path
+          click_on(sign_in_link, match: :first)
+        end.to change(User, :count).by(1)
+
+        expect(page).to have_current_path("/onboarding", ignore_query: true)
+        expect(page.html).to include("onboarding-container")
+
+        user = User.last
+
+        expect(user.remember_token).to be_present
+        expect(user.remember_created_at).to be_present
+      end
+    end
+
+    context "when trying to register with an already existing username" do
+      it "creates a new user with a temporary username" do
+        username = OmniAuth.config.mock_auth[:github].extra.raw_info.username
+        user = create(:user, :without_profile, profile_image: nil, username: username.delete("."))
+
+        expect do
+          visit sign_up_path
+          click_on(sign_in_link, match: :first)
+        end.to change(User, :count).by(1)
+
+        expect(page).to have_current_path("/onboarding", ignore_query: true)
+        expect(User.last.username).to include(user.username)
+      end
+    end
+
+    context "when using invalid credentials" do
+      let(:params) do
+        '{"callback_url"=>"http://localhost:3000/users/auth/github/callback", "state"=>"navbar_basic"}'
+      end
+
+      before do
+        omniauth_setup_invalid_credentials(:github)
+
+        allow(ForemStatsClient).to receive(:increment)
+      end
+
+      after do
+        OmniAuth.config.on_failure = OmniauthHelpers.const_get(:OMNIAUTH_DEFAULT_FAILURE_HANDLER)
+      end
+
+      it "does not create a new user or log in and notifies Datadog", :aggregate_failures do
+        omniauth_setup_authentication_error(nil, params)
+
+        expect do
+          visit sign_up_path
+          click_on(sign_in_link, match: :first)
+        end.not_to change(User, :count)
+
+        expect(page).to have_current_path("/users/sign_in")
+        expect(page).to have_button(sign_in_link)
+
+        args = omniauth_failure_args(nil, "github", params)
+        expect(ForemStatsClient).to have_received(:increment).with(
+          "omniauth.failure", *args
+        )
+      end
+    end
+
+    context "when a validation failure occurs" do
+      before do
+        # A User is invalid if their name is more than 100 chars long
+        OmniAuth.config.mock_auth[:github].extra.raw_info.name = "X" * 101
+      end
+
+      it "does not create a new user, redirects to registration, and does not report errors", :aggregate_failures do
+        allow(Rails.error).to receive(:report)
+
+        expect do
+          visit sign_up_path
+          click_on(sign_in_link, match: :first)
+        end.not_to change(User, :count)
+
+        expect(page).to have_current_path("/users/sign_up")
+        expect(Rails.error).not_to have_received(:report)
+      end
+    end
+  end
+
+  context "when a user already exists" do
+    let!(:auth_payload) { OmniAuth.config.mock_auth[:github] }
+    let(:user) { create(:user, :with_identity, identities: [:github]) }
+
+    before do
+      auth_payload.info.email = user.email
+    end
+
+    after do
+      sign_out user
+    end
+
+    context "when using valid credentials" do
+      it "logs in" do
+        visit sign_up_path
+        click_on(sign_in_link, match: :first)
+
+        expect(page).to have_current_path("/?signin=true")
+      end
+    end
+
+    context "when already signed in" do
+      it "redirects to the feed and renders the github icon on the profile", :aggregate_failures do
+        sign_in user
+        visit user_github_omniauth_authorize_path
+
+        expect(page).to have_current_path("/?signin=true")
+
+        visit user_profile_path(user.username)
+
+        expect(page).to have_css("svg.crayons-icon.shrink-0", text: "github website")
+      end
+    end
+  end
+
+  context "when community is in invite-only mode" do
+    before do
+      allow(ForemInstance).to receive(:invitation_only?).and_return(true)
+    end
+
+    it "doesn't present the authentication option" do
+      visit sign_up_path(state: "new-user")
+      expect(page).to have_no_text(sign_in_link)
+      expect(page).to have_text("invite only")
+    end
+  end
+end

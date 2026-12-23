@@ -1,0 +1,172 @@
+<% @billboards = get_homepage_sidebar_billboards %>
+<aside class="side-bar sidebar-additional sidebar-sticky-container showing grid gap-4" id="sidebar-additional">
+  <% if user_signed_in? && @onboarding_checklist %>
+    <%= render "sidebars/onboarding_progress" %>
+  <% end %>
+
+  <% if @billboards.first %>
+    <%= render partial: "shared/billboard", locals: { billboard: @billboards.first, data_context_type: BillboardEvent::CONTEXT_TYPE_HOME } %>
+  <% end %>
+  <% if user_signed_in? && @active_discussions.any? %>
+    <% if Settings::General.display_sidebar_active_discussions %>
+      <section class="crayons-card crayons-card--secondary crayons-layout__content" id="active-discussions">
+        <header class="crayons-card__header">
+          <h3 class="crayons-subtitle-2">
+            <%= t("views.main.side.active_discussions") %>
+          </h3>
+        </header>
+        <div>
+          <% @active_discussions.each do |plucked_article| %>
+            <% next if plucked_article[1] == "[Boost]" %>
+            <%= render "articles/widget_list_item", plucked_article: plucked_article, show_comment_count: true %>
+          <% end %>
+        </div>
+      </section>
+    <% end %>
+  <% end %>
+
+  <% if @upcoming_events&.any? %>
+    <section class="crayons-card crayons-card--secondary crayons-layout__content sidebar-events-card" id="upcoming-events">
+      <header class="crayons-card__header sidebar-events-card__header">
+        <h3 class="crayons-subtitle-2 sidebar-events-card__title">
+          <% if @upcoming_events.any?(&:live?) %>
+            <span class="sidebar-events-card__live-dot" aria-hidden="true"></span>
+          <% end %>
+          <%= sidebar_events_heading(@upcoming_events) %>
+        </h3>
+      </header>
+      <div class="sidebar-events-card__list">
+        <% @upcoming_events.each do |event| %>
+          <% link_target = event_link_target(event) %>
+          <% is_live = event.live? %>
+          <a class="crayons-link crayons-link--contentful sidebar-event-item" href="<%= link_target %>">
+            <% if event.cover_image.present? %>
+              <div class="sidebar-event-item__cover">
+                <img src="<%= event.cover_image.url %>" alt="<%= event.title %>" class="sidebar-event-item__cover-img" loading="lazy" />
+              </div>
+            <% end %>
+            <div class="sidebar-event-item__badges">
+              <span class="sidebar-event-item__type sidebar-event-item__type--<%= event.type_of %>">
+                <%= sidebar_event_type_label(event) %>
+              </span>
+              <% if is_live %>
+                <span class="c-indicator c-indicator--danger sidebar-event-item__live fw-bold">
+                  <span class="sidebar-event-item__live-dot" aria-hidden="true"></span>
+                  <%= t("views.main.side.events.live_badge") %>
+                </span>
+              <% end %>
+            </div>
+            <div class="sidebar-event-item__title">
+              <%= truncate(event.title, length: 100) %>
+            </div>
+            <div class="crayons-link__secondary sidebar-event-item__secondary">
+              <svg class="sidebar-event-item__icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+                <line x1="16" y1="2" x2="16" y2="6"></line>
+                <line x1="8" y1="2" x2="8" y2="6"></line>
+                <line x1="3" y1="10" x2="21" y2="10"></line>
+              </svg>
+              <span>
+                <% if is_live %>
+                  <%= event.formatted_date_range %>
+                <% else %>
+                  <%= event.start_time.in_time_zone.strftime("%b %-d, %H:%M %Z") %>
+                <% end %>
+              </span>
+            </div>
+          </a>
+        <% end %>
+      </div>
+    </section>
+  <% end %>
+
+  <% if @billboards.second %>
+    <%= render partial: "shared/billboard", locals: { billboard: @billboards.second, data_context_type: BillboardEvent::CONTEXT_TYPE_HOME } %>
+  <% end %>
+
+  <% cache(release_adjusted_cache_key("main-article-right-sidebar-discussions-#{params[:timeframe]}-#{user_signed_in?}-#{RequestStore.store[:subforem_id]}"), expires_in: (params[:timeframe].blank? ? 90 : 180).seconds) do %>
+    <% if is_root_subforem? %>
+      <% Subforem.where(discoverable: true, root: false).each do |subforem| %>
+        <% order = Arel.sql("last_comment_at + (INTERVAL '1 minute' * LEAST(comment_score, 50)) DESC") %>
+        <% articles = Article.where(subforem_id: subforem.id).published
+          .where("comments_count > ?", 0)
+          .with_at_least_home_feed_minimum_score
+          .where("published_at > ?", 1.week.ago)
+          .limit(5)
+          .order(order)
+          .pluck(:path, :title, :comments_count, :created_at, :subforem_id) %>
+        <% next if articles.empty? %>
+        <section class="crayons-card crayons-card--secondary crayons-layout__content">
+          <header class="crayons-card__header">
+            <h3 class="crayons-subtitle-2">
+              <a href="https://<%= subforem.domain %>" class="crayons-link">
+                <img src="<%= Settings::General.logo_png(subforem_id: subforem.id) %>" alt="<%= Settings::Community.community_name(subforem_id: subforem.id) %>" class="crayons-avatar crayons-avatar--s mr-1" style="border-radius: 3px !important" />
+                <%= Settings::Community.community_name(subforem_id: subforem.id) %>
+              </a>
+            </h3>
+            <div class="fs-xs color-base-70">
+              <%= Settings::Community.community_description(subforem_id: subforem.id) %>
+            </div>
+          </header>
+          <div>
+            <% articles.each do |plucked_article| %>
+              <% next if plucked_article[1] == "[Boost]" %>
+              <%= render "articles/widget_list_item", plucked_article: plucked_article, show_comment_count: true %>
+            <% end %>
+          </div>
+        </section>
+      <% end %>
+    <% else %>
+      <% Tag.where(name: Settings::General.sidebar_tags).find_each do |tag| %>
+        <section class="crayons-card crayons-card--secondary crayons-layout__content">
+          <header class="crayons-card__header">
+            <h3 class="crayons-subtitle-2"><a href="/t/<%= tag.name %>" class="crayons-link">#<%= tag.name %></a></h3>
+            <div class="fs-xs color-base-70">
+              <%= tag.short_summary %>
+            </div>
+          </header>
+          <div>
+            <% if tag.name == "help" %>
+              <% Article.active_help.limit(5).pluck(:path, :title, :comments_count, :created_at, :subforem_id).each do |plucked_article| %>
+                <% next if plucked_article[1] == "[Boost]" %>
+                <%= render "articles/widget_list_item", plucked_article: plucked_article, show_comment_count: true %>
+              <% end %>
+            <% else %>
+              <% active_threads(tags: [tag.name], time_ago: Timeframe.datetime(params[:timeframe]), count: 5).each do |plucked_article| %>
+                <% next if plucked_article[1] == "[Boost]" %>
+                <%= render "articles/widget_list_item", plucked_article: plucked_article, show_comment_count: true %>
+              <% end %>
+            <% end %>
+          </div>
+        </section>
+      <% end %>
+    <% end %>
+  <% end %>
+  <% if !user_signed_in? && RequestStore.store[:subforem_id] == RequestStore.store[:default_subforem_id] %>
+    <% cache("seo-boostable-posts-homepage-#{params[:timeframe]}-#{RequestStore.store[:subforem_id]}", expires_in: 18.hours) do %>
+      <% boostable_posts = Article.from_subforem.seo_boostable(nil, Timeframe.datetime(params[:timeframe])) %>
+      <% if boostable_posts.present? %>
+        <section class="widget">
+          <header>
+            <h4><%= t("views.main.side.trend") %></h4>
+          </header>
+          <div class="widget-body">
+            <div class="widget-link-list">
+              <% boostable_posts.each do |plucked_article| %>
+                <% next if plucked_article[1] == "[Boost]" %>
+                <%= render "articles/widget_list_item", plucked_article: plucked_article, show_comment_count: false %>
+              <% end %>
+            </div>
+          </div>
+        </section>
+      <% end %>
+    <% end %>
+  <% end %>
+  
+  <% if @billboards.third %>
+    <div class="sidebar-sticky-element" id="sticky-billboard">
+      <%= render partial: "shared/billboard", locals: { billboard: @billboards.third, data_context_type: BillboardEvent::CONTEXT_TYPE_HOME } %>
+    </div>
+  <% end %>
+
+</aside>

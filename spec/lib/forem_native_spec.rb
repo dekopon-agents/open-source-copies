@@ -1,0 +1,7101 @@
+require "rails_helper"
+require "exifr/jpeg"
+
+RSpec.describe ForemNative do
+  let(:legacy_split_word_count) do
+    ->(content) { content.to_s.split(/\W+/).count }
+  end
+
+  let(:legacy_calculate_reading_time) do
+    ->(content) { (legacy_split_word_count.call(content) / 275.0).ceil }
+  end
+
+  describe ".json_encoded_size (normalized transcript validation)" do
+    let(:validator) { AgentSessionParsers::NormalizedDataValidator }
+
+    # Builds a minimal valid normalized transcript fixture wrapping the given text value.
+    def transcript_with(value)
+      { "messages" => [{ "role" => "user", "content" => [{ "type" => "text", "text" => value }] }] }
+    end
+
+    it "counts exact encoded bytes for scalars, controls, Unicode, HTML, CRLF and nested containers" do
+      values = [nil, true, false, 0, -(2**63), (2**63) - 1, :symbol, [], {}, "", "é 😀 漢字",
+                "<>& \"quoted\" \\ \r\n\t", (0..31).map(&:chr).join, "\u2028\u2029",
+                { "a" => [nil, false, {}, [], { "key" => "&#64; &amp;" }] }]
+      escape_modes = [true, false]
+      values.each do |value|
+        escape_modes.each do |escape_html|
+          expected = ActiveSupport::JSON.encode(value, escape_html_entities: escape_html).bytesize
+          expect(described_class.json_encoded_size(value, escape_html_entities: escape_html)).to eq(expected)
+        end
+      end
+    end
+
+    it "declines values requiring Ruby conversions, custom methods or unsupported encodings" do
+      custom = { "messages" => [] }
+      def custom.to_json(*)
+        '"custom"'
+      end
+      values = [1.25, Float::NAN, Float::INFINITY, 2**70, Time.zone.at(0), Object.new,
+                "safe".html_safe, "binary".b, "é".encode("ISO-8859-1"), "\xFF".force_encoding("UTF-8"),
+                Class.new(Array).new, Class.new(Hash).new, Class.new(String).new("text"),
+                { a: 1 }, { a: 2 }.merge("a" => 1), { nil => "x" }, custom,
+                100.times.reduce([]) { |acc, _elem| [acc] }]
+      values.each { |value| expect(described_class.json_encoded_size(value)).to be_nil }
+      expect(validator.new(custom).__send__(:native_json_size)).to be_nil
+      expect(validator.new(custom).__send__(:legacy_json_size)).to eq(custom.to_json.bytesize)
+    end
+
+    it "preserves fallback results and errors for out-of-domain transcript values" do
+      [1.25, 1e-7, 2**70, "safe".html_safe, "binary".b, { a: 1 }, Time.zone.at(0)].each do |value|
+        data = transcript_with(value)
+        expect(described_class.json_encoded_size(data)).to be_nil
+        instance = validator.new(data)
+        expect(instance.__send__(:validate_size)).to be_empty
+        expect(instance.__send__(:legacy_json_size)).to eq(data.to_json.bytesize)
+      end
+      invalid = transcript_with("\xFF".force_encoding("UTF-8"))
+      expect { validator.validate(invalid) }.to raise_error(JSON::GeneratorError)
+    end
+
+    it "defers cycles to the legacy serializer" do
+      cyclic = []
+      cyclic << cyclic
+      expect(described_class.json_encoded_size(cyclic)).to be_nil
+    end
+
+    it "matches native sizes and end-to-end validation for 1,000 seeded randomized transcripts" do
+      rng = Random.new(424_242)
+      fragments = ["abc", "<>&", "\u2028", "\u2029", "😀", "漢字", "\0", "\r\n", "\\", '\"', "&#64;"]
+      stub_const("AgentSessionParsers::NormalizedDataValidator::MAX_JSON_SIZE", 400)
+      1_000.times do
+        text = Array.new(rng.rand(0..30)) { fragments.sample(random: rng) }.join
+        data = transcript_with(text)
+        data["metadata"] = { "values" => [rng.rand(-(2**63)..((2**63) - 1)), nil, true, false, text] }
+        instance = validator.new(data)
+        expected_size = data.to_json.bytesize
+        expect(described_class.json_encoded_size(data)).to eq(expected_size)
+        # Exercise both accepted and rejected payloads without allocating 10 MB per iteration.
+        expected = if expected_size > validator::MAX_JSON_SIZE
+                     ["Normalized data is too large (#{expected_size} bytes, max #{validator::MAX_JSON_SIZE})"]
+                   else
+                     []
+                   end
+        expect(instance.validate.map(&:message)).to eq(expected)
+      end
+    end
+  end
+
+  describe ".postprocess_transcript_html and transcript primitives" do
+    let(:legacy_wrap) do
+      lambda do |html|
+        html.gsub(%r{<pre><code>(.*?)</code></pre>}m) do
+          %(<pre class="highlight"><code>#{Regexp.last_match(1)}</code></pre>)
+        end
+      end
+    end
+
+    let(:legacy_redact) do
+      ->(html) { html.gsub("[REDACTED]", '<span class="agent-session-redacted">[REDACTED]</span>') }
+    end
+
+    let(:renderer) { AgentSessionRenderers::MarkdownRenderer }
+
+    it "preserves exact bytes for empty, Unicode, entity, CRLF, nested and adjacent matches" do
+      inputs = [
+        "", "plain 🚀 日本語\r\n\0", "<pre><code></code></pre>",
+        "<pre><code>a\r\n&amp; &#64; 🚀</code></pre><pre><code>b</code></pre>",
+        "<pre><code><pre><code>nested</code></pre></code></pre>",
+        '<pre class="highlight"><code>[REDACTED]</code></pre>',
+        '<pre><code class="ruby">[REDACTED]</code></pre>',
+        '<a href="[REDACTED]">&#91;REDACTED] [redacted] [REDACTED]</a>',
+        "[REDACTED][REDACTED]<pre><code>[REDACTED]</code></pre>"
+      ]
+
+      inputs.each do |html|
+        wrapped = legacy_wrap.call(html)
+        expect(described_class.wrap_untagged_codeblocks(html)).to eq(wrapped)
+        expect(described_class.style_redaction_markers(html)).to eq(legacy_redact.call(html))
+        expect(described_class.postprocess_transcript_html(html)).to eq(legacy_redact.call(wrapped))
+        expect(described_class.postprocess_transcript_html(html, redact: false)).to eq(wrapped)
+      end
+    end
+
+    it "returns nil for unsupported types and encodings" do
+      inputs = [nil, [], 42, "binary".b, "[REDACTED]".encode("UTF-16LE"), "\xFF".force_encoding("UTF-8")]
+      inputs << Class.new(String).new("[REDACTED]")
+      inputs << "[REDACTED]".html_safe
+
+      inputs.each do |html|
+        expect(described_class.wrap_untagged_codeblocks(html)).to be_nil
+        expect(described_class.style_redaction_markers(html)).to be_nil
+        expect(described_class.postprocess_transcript_html(html)).to be_nil
+      end
+    end
+
+    it "returns fresh mutable strings without copying unchanged buffers or mutating the input" do
+      html = "plain 🚀".freeze
+      result = described_class.postprocess_transcript_html(html)
+
+      expect(result).to eq(html)
+      expect(result).not_to equal(html)
+      expect(result).not_to be_frozen
+      result << "!"
+      expect(html).to eq("plain 🚀")
+      expect(result.encoding).to eq(Encoding::UTF_8)
+    end
+
+    it "defers incomplete blocks and preserves the caller's legacy output" do
+      ["<pre><code>[REDACTED]", "<pre><code>ok</code></pre><pre><code>unclosed"].each do |html|
+        expect(described_class.postprocess_transcript_html(html)).to be_nil
+        expect(renderer.highlight_code_blocks(html, redact: true)).to eq(legacy_redact.call(legacy_wrap.call(html)))
+      end
+    end
+
+    it "preserves caller output and encoding when binary or safe strings defer" do
+      ["<pre><code>🚀 [REDACTED]</code></pre>".b, "<pre><code>[REDACTED]</code></pre>".html_safe].each do |html|
+        expected = legacy_redact.call(legacy_wrap.call(html))
+        actual = renderer.highlight_code_blocks(html, redact: true)
+        expect(actual).to eq(expected)
+        expect(actual.encoding).to eq(expected.encoding)
+        expect(actual.class).to eq(expected.class)
+      end
+    end
+
+    it "matches both primitives, the fused kernel and caller across 1,000 randomized inputs" do
+      rng = Random.new(424_242)
+      parts = [
+        "plain 🚀 日本語", "\r\n", "\0", "&amp; &#64; &#91;REDACTED]", "[REDACTED]",
+        "<pre><code>", "</code></pre>", "<pre><code>x\n[REDACTED]</code></pre>",
+        '<pre class="highlight"><code>[REDACTED]</code></pre>',
+        "[redacted]", "<PRE><code>x</code></PRE>", "<pre> <code>x</code></pre>"
+      ]
+
+      1_000.times do
+        html = Array.new(rng.rand(0..30)) { parts.sample(random: rng) }.join.force_encoding(Encoding::UTF_8)
+        wrapped = legacy_wrap.call(html)
+        expected = legacy_redact.call(wrapped)
+
+        expect(described_class.wrap_untagged_codeblocks(html) || wrapped).to eq(wrapped)
+        expect(described_class.style_redaction_markers(html)).to eq(legacy_redact.call(html))
+        native = described_class.postprocess_transcript_html(html)
+        expect(native || renderer.highlight_code_blocks(html, redact: true)).to eq(expected)
+        expect(renderer.highlight_code_blocks(html, redact: true)).to eq(expected)
+        expect(renderer.highlight_code_blocks(html)).to eq(wrapped)
+      end
+    end
+  end
+
+  describe ".available? and Builder.normalized_platform" do
+    it "loads the compiled Rust native extension directly" do
+      expect(described_class.available?).to be(true)
+      expect(described_class.native_loaded?).to be(true)
+    end
+
+    it "normalizes OS version suffixes on RUBY_PLATFORM for precompiled binary lookup" do
+      expect(ForemNative::Builder.normalized_platform("arm64-darwin23")).to eq("arm64-darwin")
+      expect(ForemNative::Builder.normalized_platform("x86_64-darwin22")).to eq("x86_64-darwin")
+      expect(ForemNative::Builder.normalized_platform("x86_64-linux-gnu")).to eq("x86_64-linux")
+      expect(ForemNative::Builder.normalized_platform("x86_64-linux")).to eq("x86_64-linux")
+      expect(ForemNative::Builder.precompiled_binary_exists?).to be(true)
+    end
+  end
+
+  describe ".split_word_count and .calculate_reading_time" do
+    let(:edge_cases) do
+      [
+        nil,
+        "",
+        "   ",
+        "\n\t\r",
+        "... --- !!! ???",
+        "🚀 🌟 🎉",
+        "hello",
+        "hello world",
+        "  hello world  ",
+        "...hello...world...",
+        "\n\thello\n",
+        "123_456",
+        "café résumé",
+        "🚀 hello 🌟",
+        "日本語 test 123",
+        "```ruby\ndef foo_bar(x = 1)\n  x + 2\nend\n```",
+        Array.new(274, "word").join(" "),
+        Array.new(275, "word").join(" "),
+        " #{Array.new(275, 'word').join(' ')}",
+        Array.new(276, "word").join(" "),
+        Array.new(550, "word").join(" "),
+        Array.new(551, "word").join(" "),
+      ]
+    end
+
+    it "matches the legacy Ruby reference calculation across all edge cases and boundary conditions" do
+      edge_cases.each do |input|
+        expected_words = legacy_split_word_count.call(input)
+        expected_minutes = legacy_calculate_reading_time.call(input)
+
+        expect(described_class.split_word_count(input)).to eq(expected_words),
+                                                           "word count mismatch for #{input.inspect}"
+        expect(described_class.calculate_reading_time(input)).to eq(expected_minutes),
+                                                                 "reading time mismatch for #{input.inspect}"
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated Markdown and Unicode inputs" do
+      tokens = [
+        "word", "Rust", "Ruby_3_3", "0", "42", " ", "  ", "\n", "\r\n", "\t",
+        ".", ",", "!", "-", "_", "`", "```", "|", "\\|", "é", "ü", "🚀", "中",
+        "[link](https://dev.to)", "{% raw %}", "## Heading"
+      ]
+      rng = Random.new(20_261_023)
+
+      1_000.times do |iteration|
+        piece_count = rng.rand(0..120)
+        sample = Array.new(piece_count) { tokens.sample(random: rng) }.join
+
+        expected_words = legacy_split_word_count.call(sample)
+        actual_words = described_class.split_word_count(sample)
+        expect(actual_words).to eq(expected_words),
+                                "Differential word_count mismatch at iteration #{iteration} for #{sample.inspect}"
+
+        expected_time = legacy_calculate_reading_time.call(sample)
+        actual_time = described_class.calculate_reading_time(sample)
+        expect(actual_time).to eq(expected_time),
+                               "Differential reading_time mismatch at iteration #{iteration} for #{sample.inspect}"
+      end
+    end
+  end
+
+  describe ".color_brightness" do
+    let(:legacy_brightness) do
+      lambda do |hex, amount, only_values|
+        rgb = hex.match(/^#?(?<r>..)(?<g>..)(?<b>..)$/).named_captures.to_h { |key, color| [key.to_sym, color.hex] }
+        rgb = rgb.transform_values { |color| (color * amount).round }
+        only_values ? format("%<r>d, %<g>d, %<b>d", rgb) : format("#%<r>02x%<g>02x%<b>02x", rgb)
+      rescue StandardError
+        hex
+      end
+    end
+
+    let(:edge_hexes) do
+      [
+        nil, "", "#", "#fff", "#12345", "#1234567", "##12345", "#ccddee", "ccddee", "#CCDDEE", "#000000",
+        "#ffffff", "#-1-1-1", "#0x0x0x", "# 1 2 3", "#1_2_3_", "#12345g", "#ccddee\n", "\n#ccddee",
+        "foo\n#ccddee", "#ccddee\r\n", "#éééééé", "#🚀🚀🚀", "#日本語", "#ccddee".encode("UTF-16LE"),
+        "#ccddee".b, :"#ccddee"
+      ]
+    end
+
+    let(:edge_amounts) do
+      [1, 0, -1, 2, 0.0, -0.0, 0.5, 0.625, 0.8, 0.88, 1.0, 1.35, -0.4, -0.6, 1e300, -1e300, 2**40,
+       Float::INFINITY, -Float::INFINITY, Float::NAN, Rational(1, 2), nil, "1"] +
+        Color::CompareHex::ACCENT_MODIFIERS
+    end
+
+    it "matches the legacy Ruby reference across edge-case hexes and amounts" do
+      edge_hexes.product(edge_amounts, [false, true]).each do |hex, amount, only_values|
+        expected = legacy_brightness.call(hex, amount, only_values)
+        native = described_class.color_brightness(hex, amount, only_values: only_values)
+        actual = Color::CompareHex.new([hex]).brightness(amount, only_values: only_values)
+        message = "mismatch for #{hex.inspect} * #{amount.inspect} (only_values: #{only_values})"
+        if expected.is_a?(String)
+          expect(native).to eq(expected), message unless native.nil?
+          expect(actual).to eq(expected), message
+          expect(actual.encoding).to eq(expected.encoding), message
+        else
+          expect(native).to be_nil, message
+          expect(actual).to equal(expected), message
+        end
+      end
+    end
+
+    it "returns nil from the native function for inputs outside the strict #rrggbb domain" do
+      expect(ForemNative::Native.color_brightness("#ccddee", 0.5, false)).to eq("#666f77")
+      expect(ForemNative::Native.color_brightness("#ccddee\n", 0.5, false)).to be_nil
+      expect(ForemNative::Native.color_brightness("#010101", -0.6, false)).to be_nil
+      expect(ForemNative::Native.color_brightness("#ffffff", Float::NAN, true)).to be_nil
+    end
+
+    it "passes differential equivalence across 1,000 generated hex colors and amounts" do
+      srand(424_242)
+      rng = Random.new(424_242)
+      hex_chars = [*"0".."9", *"a".."f", *"A".."F"]
+      noise_chars = hex_chars + ["#", "-", "+", " ", "_", "x", "g", "\n", "é", "🚀"]
+      modifiers = Color::CompareHex::ACCENT_MODIFIERS + [0.625, 0.88, 1.35, 0.8, 1, 0, 2]
+
+      1_000.times do |iteration|
+        prefix = rng.rand < 0.8 ? "#" : ""
+        hex = if rng.rand < 0.85
+                prefix + Array.new(6) { hex_chars.sample(random: rng) }.join
+              else
+                prefix + Array.new(rng.rand(0..8)) { noise_chars.sample(random: rng) }.join
+              end
+        amount = case rng.rand(4)
+                 when 0 then modifiers.sample(random: rng)
+                 when 1 then Color::CompareHex::ACCENT_MODIFIERS.sample(random: rng)**rng.rand(-3..3)
+                 when 2 then (rng.rand * 4.0) - 0.5
+                 else rng.rand(-2..5)
+                 end
+        only_values = rng.rand < 0.5
+
+        expected = legacy_brightness.call(hex, amount, only_values)
+        native = described_class.color_brightness(hex, amount, only_values: only_values)
+        message = "iteration #{iteration}: #{hex.inspect} * #{amount.inspect} (only_values: #{only_values})"
+
+        expect(native).to eq(expected), message unless native.nil?
+        expect(Color::CompareHex.new([hex]).brightness(amount, only_values: only_values)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".color_accent" do
+    let(:legacy_accent) do
+      lambda do |hex, amount|
+        Color::CompareHex::ACCENT_MODIFIERS.each do |modifier|
+          with_brightness = begin
+            rgb = hex.match(/^#?(?<r>..)(?<g>..)(?<b>..)$/).named_captures.to_h do |key, color|
+              [key.to_sym, color.hex]
+            end
+            format("#%<r>02x%<g>02x%<b>02x", rgb.transform_values { |color| (color * (modifier**amount)).round })
+          rescue StandardError
+            hex
+          end
+          break with_brightness if with_brightness.size == 7
+        end
+      end
+    end
+
+    it "matches the legacy reference across strict and malformed colors" do
+      ["#ccddee", "ccddee", "#000000", "#ffffff", "#123456", "#123456\n", "#éééééé", "#🚀🚀🚀"].each do |hex|
+        [1, 0, -1, 0.5, 1.25, 2, Float::INFINITY, Float::NAN].each do |amount|
+          expected = legacy_accent.call(hex, amount)
+          native = described_class.color_accent(hex, amount)
+          expect(native).to eq(expected) unless native.nil?
+          expect(Color::CompareHex.new([hex]).accent(amount)).to eq(expected)
+        end
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated hex colors and amounts" do
+      rng = Random.new(424_242)
+      hex_chars = [*"0".."9", *"a".."f", *"A".."F"]
+      noise_chars = hex_chars + ["#", "-", "+", " ", "_", "x", "g", "\n", "é", "🚀"]
+
+      1_000.times do |iteration|
+        prefix = rng.rand < 0.8 ? "#" : ""
+        hex = if rng.rand < 0.85
+                prefix + Array.new(6) { hex_chars.sample(random: rng) }.join
+              else
+                prefix + Array.new(rng.rand(0..8)) { noise_chars.sample(random: rng) }.join
+              end
+        amount = (rng.rand * 4.0) - 0.5
+        expected = legacy_accent.call(hex, amount)
+        native = described_class.color_accent(hex, amount)
+        actual = Color::CompareHex.new([hex]).accent(amount)
+        message = "iteration #{iteration}: #{hex.inspect} ** #{amount.inspect}"
+        expect(native).to eq(expected), message unless native.nil?
+        expect(actual).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".color_opacity" do
+    let(:legacy_opacity) do
+      lambda do |hex, alpha|
+        rgb = hex.match(/^#?(?<r>..)(?<g>..)(?<b>..)$/).named_captures.to_h { |key, color| [key.to_sym, color.hex] }
+        format("rgba(%<r>d, %<g>d, %<b>d, %<a>.2f)", rgb.merge(a: alpha))
+      end
+    end
+
+    let(:edge_hexes) do
+      [
+        nil, "", "#", "#fff", "#12345", "#1234567", "##12345", "#123456", "123456", "#3B49DF", "#000000",
+        "#ffffff", "#-1-1-1", "#0x0x0x", "# 1 2 3", "#12345g", "#123456\n", "\n#123456", "foo\n#123456",
+        "#123456\r\n", "#éééééé", "#🚀🚀🚀", "#123456".encode("UTF-16LE"), "#123456".b, :"#123456"
+      ]
+    end
+
+    let(:edge_alphas) do
+      [0.1, 0.0, -0.0, 0.5, 1, 0, -1, 0.29, 0.07, 12.34, -0.1, 0.125, 0.375, 2.675, 1.005, 0.015, 0.025,
+       1.0 / 3, 0.001, -0.004, 5e-324, 999_999_999.99, 1e9, 2**31, 2**40, 1e300, -1e300, Float::INFINITY,
+       -Float::INFINITY, Float::NAN, Rational(1, 2), "0.5", nil]
+    end
+
+    let(:outcome) do
+      lambda do |&block|
+        block.call
+      rescue StandardError => e
+        e.class
+      end
+    end
+
+    it "matches the legacy Ruby reference across edge-case hexes and alphas" do
+      edge_hexes.product(edge_alphas).each do |hex, alpha|
+        expected = outcome.call { legacy_opacity.call(hex, alpha) }
+        native = described_class.color_opacity(hex, alpha)
+        actual = outcome.call { Color::CompareHex.new([hex]).opacity(alpha) }
+        message = "mismatch for #{hex.inspect} @ #{alpha.inspect}"
+
+        expect(native).to eq(expected), message unless native.nil?
+        expect(actual).to eq(expected), message
+        expect(actual.encoding).to eq(expected.encoding), message if expected.is_a?(String)
+      end
+    end
+
+    it "returns nil from the native function for malformed hexes and alphas that need rounding" do
+      expect(ForemNative::Native.color_opacity("#123456", 0.5)).to eq("rgba(18, 52, 86, 0.50)")
+      expect(ForemNative::Native.color_opacity("#123456", -0.0)).to eq("rgba(18, 52, 86, -0.00)")
+      expect(ForemNative::Native.color_opacity("#123456\n", 0.5)).to be_nil
+      expect(ForemNative::Native.color_opacity("#123456", 2.675)).to be_nil
+      expect(ForemNative::Native.color_opacity("#123456", Float::NAN)).to be_nil
+      expect(Color::CompareHex.new(["#123456"]).opacity(2.675)).to eq("rgba(18, 52, 86, 2.68)")
+    end
+
+    it "passes differential equivalence across 1,000 generated hex colors and alphas" do
+      rng = Random.new(424_242)
+      hex_chars = [*"0".."9", *"a".."f", *"A".."F"]
+      noise_chars = hex_chars + ["#", "-", "+", " ", "_", "x", "g", "\n", "é", "🚀"]
+
+      1_000.times do |iteration|
+        prefix = rng.rand < 0.8 ? "#" : ""
+        hex = if rng.rand < 0.85
+                prefix + Array.new(6) { hex_chars.sample(random: rng) }.join
+              else
+                prefix + Array.new(rng.rand(1..8)) { noise_chars.sample(random: rng) }.join
+              end
+        alpha = case rng.rand(4)
+                when 0 then rng.rand(-100..1_000) / 100.0
+                when 1 then rng.rand(-999_999_999_999..99_999_999_999) / 100.0
+                when 2 then (rng.rand * 4.0) - 1.0
+                else rng.rand(-2..5)
+                end
+
+        expected = outcome.call { legacy_opacity.call(hex, alpha) }
+        native = described_class.color_opacity(hex, alpha)
+        message = "iteration #{iteration}: #{hex.inspect} @ #{alpha.inspect}"
+
+        expect(native).to eq(expected), message unless native.nil?
+        expect(outcome.call { Color::CompareHex.new([hex]).opacity(alpha) }).to eq(expected), message
+      end
+    end
+
+    it "agrees with Ruby's %.2f for every hundredth from -20,000.00 to 20,000.00" do
+      (-2_000_000..2_000_000).step(7) do |hundredths|
+        alpha = hundredths / 100.0
+        expect(described_class.color_opacity("#3b49df", alpha)).to eq(legacy_opacity.call("#3b49df", alpha))
+      end
+    end
+  end
+
+  describe ".convert_deeply_nested_links_to_html" do
+    let(:legacy_convert_deeply_nested_links_to_html) do
+      lambda do |content|
+        content.gsub(/^(?: {16,}|\t{4,})[-*+ \d.]* .*$/) do |line|
+          line.gsub(/\[([^\]]*)\]\(([^)]*)\)/) { "<a href=\"#{Regexp.last_match(2)}\">#{Regexp.last_match(1)}</a>" }
+        end
+      end
+    end
+
+    let(:parser) { MarkdownProcessor::Parser.new("") }
+    let(:deep) { " " * 16 }
+
+    let(:edge_cases) do
+      [
+        "", "\n", "\r\n", "[a](b)", "- [a](b)", "#{' ' * 15}- [a](b)", "#{deep}- [a](b)", "#{deep}x [a](b)",
+        "#{deep}-[a](b)", "#{deep} [a](b)", "#{deep}1.2 [a](b)", "#{deep}٣ [a](b)", "\t\t\t- [a](b)",
+        "\t\t\t\t- [a](b)", "\t\t\t\t\t* [a](b)", "\t\t\t\tx [a](b)", "\t\t\t\t \t[a](b)", "x#{deep}- [a](b)",
+        "#{deep}- [a [b](c)", "#{deep}- [a] [b](c)", "#{deep}- [](  )", "#{deep}- [a](b(c))", "#{deep}- [a](b",
+        "#{deep}- [a]](b)", "#{deep}- [[a]](b)", "#{deep}- [a\n](b)", "#{deep}- [a](b)\r\n#{deep}+ [c](d)\r\n",
+        "#{deep}- [日本](🚀) é\n[x](y)\n#{deep}- [x](y)", "#{deep}- [a](b)\n\n\n", "\n\n#{deep}- [a](b)",
+        "#{deep}- #{'[' * 50}](b)#{')' * 5}"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_convert_deeply_nested_links_to_html.call(input)
+        expect(described_class.convert_deeply_nested_links_to_html(input)).to eq(expected), input.inspect
+        expect(parser.convert_deeply_nested_links_to_html(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid byte sequences so the parser keeps Ruby semantics" do
+      input = "#{deep}- [a](b)"
+      expected = "#{deep}- <a href=\"b\">a</a>"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.convert_deeply_nested_links_to_html(other)).to be_nil
+        result = parser.convert_deeply_nested_links_to_html(other)
+        expect(result).to eq(expected)
+        expect(result.encoding).to eq(other.encoding)
+      end
+
+      expect(ForemNative::Native.convert_deeply_nested_links_to_html("#{input}\xFF")).to be_nil
+      expect { parser.convert_deeply_nested_links_to_html("#{input}\xFF") }
+        .to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was converted" do
+      ["#{deep}- [a](b)".freeze, "- [a](b)\n    - [c](d)".freeze].each do |input|
+        result = described_class.convert_deeply_nested_links_to_html(input)
+
+        expect(result).to eq(legacy_convert_deeply_nested_links_to_html.call(input))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated nested-list Markdown inputs" do
+      rng = Random.new(424_242)
+      indents = ["", " ", "  ", " " * 4, " " * 15, " " * 16, " " * 17, " " * 20, "\t" * 3, "\t" * 4, "\t" * 5,
+                 "\t\t\t\t ", " \t\t\t\t"]
+      markers = ["", "-", "*", "+", "1.", "10.", "-.", " ", "  ", "x", "٣", "#"]
+      tokens = ["[", "]", "(", ")", "[a](b)", "[DEV](https://dev.to)", "[a [b](c)", "](", " ", "  ", "\t", "\r",
+                "word", "é", "🚀", "日本", "`", "\\|", "<", "\"", "-", "1"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..6)) do
+          indents.sample(random: rng) + markers.sample(random: rng) +
+            (rng.rand < 0.8 ? " " : "") +
+            Array.new(rng.rand(0..12)) { tokens.sample(random: rng) }.join
+        end.join(rng.rand < 0.2 ? "\r\n" : "\n")
+        sample << "\n" if rng.rand < 0.3
+
+        expected = legacy_convert_deeply_nested_links_to_html.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.convert_deeply_nested_links_to_html(sample)).to eq(expected), message
+        expect(parser.convert_deeply_nested_links_to_html(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".escape_liquid_tags_in_codeblock" do
+    let(:legacy_escape_liquid_tags_in_codeblock) do
+      lambda do |content|
+        content.gsub(/([[:space:]]*(`{3,}|~{3,}))[\s\S]*?\2|`{2}.+?`{2}|`{1}.+?`{1}/m) do |codeblock|
+          codeblock.gsub!("{% endraw %}", "{----% endraw %----}")
+          codeblock.gsub!("{% raw %}", "{----% raw %----}")
+          if codeblock.match?(/[[:space:]]*`{3,}/)
+            "\n{% raw %}\n#{codeblock}\n{% endraw %}\n"
+          else
+            "{% raw %}#{codeblock}{% endraw %}"
+          end
+        end
+      end
+    end
+
+    let(:parser) { MarkdownProcessor::Parser.new("") }
+
+    let(:edge_cases) do
+      [
+        "", "\n", "plain text", "a ` b", "`", "``", "```", "````", "`````", "``````", "`a`", "``a`", "``a``",
+        "`a```b`", "````a```", "~~", "~~~", "~~~a", "~~~a~~~", "~~~~a~~~", "~~~\nx\n~~~", "  ```a", " \t```a```",
+        "a\n```js\n{{ x }}\n```\nb", "```\r\ncode\r\n```\r\n", " 　 ```x```", "​```x```",
+        "᠎```x```", "﻿`x`", "`é` and `日本` 🚀", "`\n`", "{% raw %}`{% raw %}x{% endraw %}`",
+        "```\n{% raw %}some text{% endraw %}\n```", "``{% raw %}some text{% endraw %}``", "`{% endraw %}`",
+        "`{% raw {% raw %}%}`", "~~~\n{% endraw %}{% raw %}\n~~~", "#{' ' * 500}```x", "~~~~#{" 　~~ x\t" * 50}"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_escape_liquid_tags_in_codeblock.call(input)
+        expect(described_class.escape_liquid_tags_in_codeblock(input)).to eq(expected), input.inspect
+        expect(parser.escape_liquid_tags_in_codeblock(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid byte sequences so the parser keeps Ruby semantics" do
+      input = "a `{% raw %}` b"
+      expected = "a {% raw %}`{----% raw %----}`{% endraw %} b"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.escape_liquid_tags_in_codeblock(other)).to be_nil
+        result = parser.escape_liquid_tags_in_codeblock(other)
+        expect(result).to eq(expected)
+        expect(result.encoding).to eq(other.encoding)
+      end
+
+      expect(ForemNative::Native.escape_liquid_tags_in_codeblock("#{input}\xFF")).to be_nil
+      expect { parser.escape_liquid_tags_in_codeblock("#{input}\xFF") }
+        .to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was escaped" do
+      ["a `b` c".freeze, "no code here".freeze].each do |input|
+        result = described_class.escape_liquid_tags_in_codeblock(input)
+
+        expect(result).to eq(legacy_escape_liquid_tags_in_codeblock.call(input))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated code-heavy Markdown inputs" do
+      rng = Random.new(424_242)
+      tokens = ["`", "``", "```", "````", "`````", "~", "~~", "~~~", "~~~~", " ", "  ", "\t", "\n", "\r\n", " ",
+                "　", " ", "​", "\u0085", "word", "x", "é", "🚀", "日本", "{% raw %}", "{% endraw %}",
+                "{%", "%}", "{{ x }}", "{% tag %}", "```ruby\n", "~~~js\n", "\\", "|", "#"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_escape_liquid_tags_in_codeblock.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.escape_liquid_tags_in_codeblock(sample)).to eq(expected), message
+        expect(parser.escape_liquid_tags_in_codeblock(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".convert_escaped_pipes_outside_codeblocks" do
+    let(:legacy_convert_escaped_pipes_outside_codeblocks) do
+      lambda do |content|
+        placeholder = "\x00FOREM_ESC_PIPE\x00"
+        current_fence_marker = nil
+
+        content.each_line.map do |line|
+          if current_fence_marker
+            fence_char = current_fence_marker[0]
+            closing = /^\s*#{Regexp.escape(fence_char)}{#{current_fence_marker.length},}\s*$/
+            current_fence_marker = nil if line.match?(closing)
+            next line
+          end
+
+          opening_marker = line[/^\s*((`{3,}|~{3,}))/i, 1]
+          if opening_marker
+            current_fence_marker = opening_marker
+            next line
+          end
+
+          line.gsub!(/(`+)([^`\n]*?(?:`(?!\1)[^`\n]*?)*)\1/) { |span| span.gsub('\|') { placeholder } }
+          line.gsub!(/(?<!\\)\\\|/, "&#124;")
+          line.gsub!(placeholder) { '\|' }
+          line
+        end.join
+      end
+    end
+
+    let(:parser) { MarkdownProcessor::Parser.new("") }
+
+    let(:edge_cases) do
+      [
+        "\\|", "a\\|b", "| a\\|b | c\\|d |\n", "leave \\\\|alone", "\\\\\\|", "\\|\\|", "`a\\|b` c\\|d",
+        "`` a\\|b `` x\\|y", "``a`\\|", "`a``b\\|`", "``a`b\\|``", "`\\|", "`\\|\n\\|`", "```\na\\|b\n```\nc\\|d",
+        "~~~\na\\|b\n~~~~\nc\\|d", "````\n```\na\\|b\n````\n\\|", "  ```js\n\\|\n  ```  \r\n\\|", "~~~\n\\|\n```\n\\|",
+        "\t\v```\n\\|\n\f```\n\\|", "``` x\n\\|\n``` x\n\\|", "\\|\r\n`\\|`\r\n", "é\\|🚀 `日本\\|`",
+        "\x00FOREM_ESC_PIPE\x00 \\|", "#{'`' * 300}\\|", "`x` #{'\\|' * 200}"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_convert_escaped_pipes_outside_codeblocks.call(input.dup)
+        expect(described_class.convert_escaped_pipes_outside_codeblocks(input)).to eq(expected), input.inspect
+        expect(parser.convert_escaped_pipes_outside_codeblocks(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid byte sequences so the parser keeps Ruby semantics" do
+      input = "a\\|b `c\\|d`"
+      expected = "a&#124;b `c\\|d`"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.convert_escaped_pipes_outside_codeblocks(other)).to be_nil
+        expect(parser.convert_escaped_pipes_outside_codeblocks(other)).to eq(expected)
+      end
+
+      expect(ForemNative::Native.convert_escaped_pipes_outside_codeblocks("#{input}\xFF")).to be_nil
+      expect { parser.convert_escaped_pipes_outside_codeblocks("#{input}\xFF") }
+        .to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was converted" do
+      ["a\\|b".freeze, "`a\\|b`".freeze].each do |input|
+        result = described_class.convert_escaped_pipes_outside_codeblocks(input)
+
+        expect(result).to eq(legacy_convert_escaped_pipes_outside_codeblocks.call(input.dup))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated table and code-heavy Markdown inputs" do
+      rng = Random.new(424_242)
+      tokens = ["`", "``", "```", "````", "~", "~~", "~~~", "~~~~", "\\|", "\\|", "\\", "|", "\\\\|", " ", "\t", "\v",
+                "\n", "\r\n", "a", "word", "é", "🚀", "日本", "\x00FOREM_ESC_PIPE\x00", "```js\n", "~~~\n", "  ```", "| "]
+
+      1_000.times do |iteration|
+        sample = "\\|#{Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join}"
+
+        expected = legacy_convert_escaped_pipes_outside_codeblocks.call(sample.dup)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.convert_escaped_pipes_outside_codeblocks(sample)).to eq(expected), message
+        expect(parser.convert_escaped_pipes_outside_codeblocks(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".fixer_convert_new_lines" do
+    let(:legacy_convert_new_lines) { ->(markdown) { markdown.gsub("\r\n", "\n") } }
+    let(:fixer) { MarkdownProcessor::Fixer::Base }
+
+    let(:edge_cases) do
+      ["", "plain LF\ntext", "lone CR\r", "\r\n", "\r\r\n", "a\r\nb\r\nc", "🚀\r\n日本\né\rX"]
+    end
+
+    it "matches Ruby's gsub across line ending and Unicode edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_convert_new_lines.call(input)
+        expect(described_class.fixer_convert_new_lines(input)).to eq(expected), input.inspect
+        expect(fixer.convert_new_lines(input)).to eq(expected), input.inspect
+      end
+      expect(described_class.fixer_convert_new_lines(nil)).to be_nil
+      expect { fixer.convert_new_lines(nil) }.to raise_error(NoMethodError)
+    end
+
+    it "declines unsupported encodings, String subclasses, and invalid bytes" do
+      input = "one\r\ntwo"
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.fixer_convert_new_lines(other)).to be_nil
+        result = fixer.convert_new_lines(other)
+        expect(result).to eq(legacy_convert_new_lines.call(other))
+        expect(result.encoding).to eq(other.encoding)
+      end
+
+      invalid = "one\r\ntwo\xFF"
+      expect(ForemNative::Native.fixer_convert_new_lines(invalid)).to be_nil
+      expect(fixer.convert_new_lines(invalid)).to eq(legacy_convert_new_lines.call(invalid))
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["word", "\r\n", "\n", "\r", "🚀", "日本", "é", " ", "```ruby", "\t"]
+
+      1_000.times do |iteration|
+        input = Array.new(rng.rand(0..100)) { tokens.sample(random: rng) }.join.force_encoding(Encoding::UTF_8)
+        expected = legacy_convert_new_lines.call(input)
+        message = "iteration #{iteration}: #{input.inspect}"
+        expect(described_class.fixer_convert_new_lines(input)).to eq(expected), message
+        expect(fixer.convert_new_lines(input)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".fixer_add_quotes_to_section" do
+    let(:legacy_add_quotes_to_section) do
+      lambda do |markdown, section|
+        markdown.sub(/-{3}.*?-{3}/m) do |front_matter|
+          front_matter.gsub(/#{section}: ?(?<content>.*?)(\r\n|\n)/m) do |target|
+            captured_text = Regexp.last_match("content")
+            if captured_text.scan(/(^".*"$|^'.*'$)/).empty?
+              "#{section}: \"#{captured_text.gsub(/(?<!\\)"/, '\\"')}\"\n"
+            else
+              target
+            end
+          end
+        end
+      end
+    end
+
+    let(:fixer) { MarkdownProcessor::Fixer::Base }
+
+    let(:edge_cases) do
+      [
+        "", "no front matter", "---\ntitle: Hello\n---\nbody", "---\ntitle: a \"b\" \\\"c\\\"\n---",
+        "---\ntitle: \"Hi\"\r\ndescription: 'x'\n---", "---\ntitle: \"\n---", "---\ntitle: '\n---",
+        "---\ntitle: \"x'\n---", "---\r\ntitle:Hi\r\n---", "---\ntitle:\n---", "---\ntitle: \n---",
+        "---\ntitle:  two\n---", "---\ntitle: a\rb\r\r\n---", "---\nsubtitle: a\ntitle: b\n---\ntitle: c\n",
+        "---\ntitletitle: x\n---", "---\ntitle x\n---", "---title: x---\n", "---\ntitle: x ---\ntitle: y\n",
+        "intro ----\ntitle: x\n---", "-----title: x\n", "------\ntitle: x\n---",
+        "---\ntitle: 日本語 \"🎉\"\n---", "---\ndescription: it's \"great\"\ntitle: 'ok'\n---\n# Heading\n"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      sections = %w[title description]
+      edge_cases.each do |input|
+        sections.each do |section|
+          expected = legacy_add_quotes_to_section.call(input, section)
+          message = "#{section}: #{input.inspect}"
+          expect(described_class.fixer_add_quotes_to_section(input, section)).to eq(expected), message
+          expect(fixer.add_quotes_to_section(input, section: section)).to eq(expected), message
+        end
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, invalid bytes, and non-word sections so Fixer keeps Ruby semantics" do
+      input = "---\ntitle: a \"b\"\n---"
+      expected = "---\ntitle: \"a \\\"b\\\"\"\n---"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.fixer_add_quotes_to_section(other, "title")).to be_nil
+        expect(fixer.add_quotes_to_section(other, section: "title")).to eq(expected)
+      end
+
+      expect(described_class.fixer_add_quotes_to_section(input, "ti.le")).to be_nil
+      expect(fixer.add_quotes_to_section(input, section: "ti.le"))
+        .to eq(legacy_add_quotes_to_section.call(input, "ti.le"))
+      expect(ForemNative::Native.fixer_add_quotes_to_section("#{input}\xFF", "title")).to be_nil
+      expect { fixer.add_quotes_to_section("#{input}\xFF", section: "title") }
+        .to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was quoted" do
+      ["---\ntitle: \"a\"\n---".freeze, "---\ntitle: a\n---".freeze].each do |input|
+        result = described_class.fixer_add_quotes_to_section(input, "title")
+
+        expect(result).to eq(legacy_add_quotes_to_section.call(input, "title"))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated front matter inputs" do
+      rng = Random.new(424_242)
+      tokens = ["---", "---\n", "-", "--", "\n", "\r\n", "\r", "title", "title:", "title: ", "description: ", ":", " ",
+                "\"", "'", "\\", "\\\"", "sub", "a", "word", "é", "🚀", "日本", "\ntitle: ", "\ndescription:"]
+
+      1_000.times do |iteration|
+        sample = "---\n#{Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join}"
+        section = rng.rand(2).zero? ? "title" : "description"
+
+        expected = legacy_add_quotes_to_section.call(sample, section)
+        message = "iteration #{iteration} (#{section}): #{sample.inspect}"
+        expect(described_class.fixer_add_quotes_to_section(sample, section)).to eq(expected), message
+        expect(fixer.add_quotes_to_section(sample, section: section)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".fixer_split_tags" do
+    let(:legacy_split_tags) do
+      lambda do |markdown|
+        markdown.gsub(/\ntags:.*\n/) do |tags|
+          tags.split(" #").join(",").delete("#").gsub(":,", ": ")
+        end
+      end
+    end
+
+    let(:fixer) { MarkdownProcessor::Fixer::Base }
+
+    let(:edge_cases) do
+      [
+        "", "no tags", "tags: #a #b\n", "x\ntags: #a #b", "---\ntags: #a #b #c\n---", "---\ntags: a, b\n---",
+        "---\ntags:#a#b\n", "x\ntags: # #a ##b\n", "x\ntags::# a\n", "x\ntags: #\n", "x\ntags:\n",
+        "\ntags: #a\ntags: #b\n\ntags: #c\n", "x\r\ntags: #日本 #🚀\r\nbody #x\n", "\nTags: #a\n",
+        "---\ntitle: Hi\ntags: #ruby #rails\n---\n# Heading\n\ntags: #not #front #matter\n"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_split_tags.call(input)
+        expect(described_class.fixer_split_tags(input)).to eq(expected), input.inspect
+        expect(fixer.split_tags(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so Fixer keeps Ruby semantics" do
+      input = "x\ntags: #a #b\n"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.fixer_split_tags(other)).to be_nil
+        expect(fixer.split_tags(other)).to eq("x\ntags: a,b\n")
+      end
+
+      expect(ForemNative::Native.fixer_split_tags("#{input}\xFF")).to be_nil
+      expect { fixer.split_tags("#{input}\xFF") }.to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was split" do
+      ["no tags".freeze, "x\ntags: #a\n".freeze].each do |input|
+        result = described_class.fixer_split_tags(input)
+
+        expect(result).to eq(legacy_split_tags.call(input))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["\ntags:", "\ntags: ", "tags:", "\n", "\r\n", "\r", " ", "#", " #", "##", ",", ":", ":,", "a",
+                "ruby", "é", "🚀", "日本", "---\n", "\nTags:"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_split_tags.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.fixer_split_tags(sample)).to eq(expected), message
+        expect(fixer.split_tags(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".fixer_lowercase_published" do
+    let(:legacy_lowercase_published) do
+      lambda do |markdown|
+        markdown.gsub(/-{3}.*?-{3}/m) do |front_matter|
+          front_matter.gsub(/^published: /i, "published: ")
+        end
+      end
+    end
+
+    let(:fixer) { MarkdownProcessor::Fixer::Base }
+
+    let(:edge_cases) do
+      [
+        "", "no front matter", "---\nPublished: true\nPUBLISHED: false\n---\nPublished: x\n",
+        "---\na: 1\n---\n\n---\nPuBlIsHeD: y\n---", "---\nPublished: ---", "---Published: x\n---",
+        "--- Published: x\n---", "---\n Published: x\n---", "---\nPublished:x\n---", "---\nPublished : x\n---",
+        "---\npublished: x\n---", "---\nPubli---shed: x\n", "---\nPublished:---", "---\r\nx\rPublished: x\n---",
+        "-----\nPublished: x", "------\nPublished: x\n---", "---\r\nPublished: x\r\n---",
+        "---\nPubliſhed: 日本\nPUBLIſHED: 🎉\n---", "---\nPubliſshed: x\nPublishéd: y\n---"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_lowercase_published.call(input)
+        expect(described_class.fixer_lowercase_published(input)).to eq(expected), input.inspect
+        expect(fixer.lowercase_published(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so Fixer keeps Ruby semantics" do
+      input = "---\nPublished: true\n---"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.fixer_lowercase_published(other)).to be_nil
+        expect(fixer.lowercase_published(other)).to eq("---\npublished: true\n---")
+      end
+
+      expect(ForemNative::Native.fixer_lowercase_published("#{input}\xFF")).to be_nil
+      expect { fixer.lowercase_published("#{input}\xFF") }.to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String whether or not anything was lowercased" do
+      ["---\npublished: x\n---".freeze, "---\nPublished: x\n---".freeze].each do |input|
+        result = described_class.fixer_lowercase_published(input)
+
+        expect(result).to eq(legacy_lowercase_published.call(input))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["---", "---\n", "\n---", "--", "-", "\n", "\r\n", "\r", " ", "\nPublished: ", "published: ",
+                "Published: ", "PUBLISHED: ", "pUbLiShEd: ", "Publiſhed: ", "publi", "shed: ", "Published:",
+                "published", ": ", "true", "é", "🚀", "日本"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_lowercase_published.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.fixer_lowercase_published(sample)).to eq(expected), message
+        expect(fixer.lowercase_published(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".fixer_underscores_in_usernames" do
+    let(:legacy_underscores_in_usernames) do
+      lambda do |markdown|
+        regexp = /(?<!`)@_\w+_/
+        next markdown unless markdown.match?(regexp)
+
+        traverser = MarkdownProcessor::Traverser.new(markdown)
+        traverser.each do |line|
+          next if traverser.in_codeblock?
+
+          line.scan(regexp).each { |to_escape| line.sub!(to_escape, to_escape.gsub("_", "\\_")) }
+        end.join
+      end
+    end
+
+    let(:fixer) { MarkdownProcessor::Fixer::Base }
+
+    let(:edge_cases) do
+      [
+        "", "@_xy_", "@_x_y_", "@__", "@___", "@_a", "@_a_b", "_make this cursive_", "a@_b_c@_d_", "@_a_@_b_",
+        "@@_a_", "`@_a_`", "`@_a_ @_a_", "x`@_a_b_ @_a_", "@_a_\r\n@_b_", "@_é_ @_aé_x_", "日本 @_🎉_ @_日_本_",
+        "@_dev_\n```ruby\n@_in_code_\n```\n@_out_\n", "``` @_fence_\n@_in_\n```\n", "```@_fence_\n@_in_\n```\n",
+        "```\n@_open_forever_\n", "``` ```\n@_a_\n", "\n\n@_a_\n\n", "@_a_\r@_b_"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_underscores_in_usernames.call(input)
+        expect(described_class.fixer_underscores_in_usernames(input)).to eq(expected), input.inspect
+        expect(fixer.underscores_in_usernames(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so Fixer keeps Ruby semantics" do
+      input = "@_dev_ `@_code_`"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.fixer_underscores_in_usernames(other)).to be_nil
+        expect(fixer.underscores_in_usernames(other)).to eq("@\\_dev\\_ `@_code_`")
+      end
+
+      expect(ForemNative::Native.fixer_underscores_in_usernames("#{input}\xFF")).to be_nil
+      expect { fixer.underscores_in_usernames("#{input}\xFF") }.to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns the input itself when nothing is escaped, like the legacy early return" do
+      input = "no usernames".freeze
+
+      expect(described_class.fixer_underscores_in_usernames(input)).to equal(input)
+      expect(legacy_underscores_in_usernames.call(input)).to equal(input)
+    end
+
+    it "returns a new mutable UTF-8 String when a username is escaped" do
+      input = "@_dev_".freeze
+      result = described_class.fixer_underscores_in_usernames(input)
+
+      expect(result).to eq(legacy_underscores_in_usernames.call(input))
+      expect(result).not_to be_frozen
+      expect(result.encoding).to eq(Encoding::UTF_8)
+      expect { result << "!" }.not_to(change { input })
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["@_", "@", "_", "__", "a", "Z9", "dev", "`", "```", "```ruby", "\n", "\r\n", "\r", " ", "@_dev_",
+                "@_x_y_", "`@_a_", "\\", "-", "é", "🚀", "日本"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..40)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_underscores_in_usernames.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.fixer_underscores_in_usernames(sample)).to eq(expected), message
+        expect(fixer.underscores_in_usernames(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".convert_code_tags_to_triple_backticks" do
+    let(:legacy_convert_code_tags_to_triple_backticks) do
+      lambda do |content|
+        next content unless /^<code>$/.match?(content)
+        next content if content.include?("<code>") && content.include?("<pre>")
+
+        content.gsub(%r{^</?code>$}, "\n```\n")
+      end
+    end
+
+    let(:parser) { MarkdownProcessor::Parser.new("") }
+
+    let(:edge_cases) do
+      [
+        "", "<code>", "</code>", "<code></code>", "<code>\n</code>", "a<code>\n</code>", "x\n<code>\r\n</code>\n",
+        "<code>\r</code>", "\r\n<code>\r\n<code>\n</code>\r\n", "<code>\nhi\n</code>\n</code>x\n<pre>z",
+        "<pre>\n<code>\n code \n</code>\n</pre>", "<code>\n<PRE>\n</code>", "\n<code>\n\n</code>\n",
+        "\n</code>\n<code>\n", "é\n<code>\n日本\n</code>", "<code>\n</CODE>\n<code >\n<//code>\n</code>",
+        "🚀<code>\n<code>🚀\n<code>\n", "inline <code>x</code> only\n"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_convert_code_tags_to_triple_backticks.call(input)
+        expect(described_class.convert_code_tags_to_triple_backticks(input)).to eq(expected), input.inspect
+        expect(parser.convert_code_tags_to_triple_backticks(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so the parser keeps Ruby semantics" do
+      input = "<code>\nx\n</code>"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.convert_code_tags_to_triple_backticks(other)).to be_nil
+        expect(parser.convert_code_tags_to_triple_backticks(other)).to eq("\n```\n\nx\n\n```\n")
+      end
+
+      expect(ForemNative::Native.convert_code_tags_to_triple_backticks("#{input}\xFF")).to be_nil
+      expect { parser.convert_code_tags_to_triple_backticks("#{input}\xFF") }
+        .to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns the input itself when nothing is converted, like the legacy early returns" do
+      ["no code tags".freeze, "<pre>\n<code>\n</code>".freeze].each do |input|
+        expect(described_class.convert_code_tags_to_triple_backticks(input)).to equal(input)
+        expect(legacy_convert_code_tags_to_triple_backticks.call(input)).to equal(input)
+      end
+    end
+
+    it "returns a new mutable UTF-8 String when code tags are converted" do
+      input = "<code>\nx\n</code>".freeze
+      result = described_class.convert_code_tags_to_triple_backticks(input)
+
+      expect(result).to eq(legacy_convert_code_tags_to_triple_backticks.call(input))
+      expect(result).not_to be_frozen
+      expect(result.encoding).to eq(Encoding::UTF_8)
+      expect { result << "!" }.not_to(change { input })
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["<code>", "</code>", "<code>\n", "\n</code>", "<pre>", "</pre>", "<", ">", "/", "code", "<code",
+                "\n", "\r\n", "\r", " ", "x", "```", "é", "🚀", "日本"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..30)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_convert_code_tags_to_triple_backticks.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.convert_code_tags_to_triple_backticks(sample)).to eq(expected), message
+        expect(parser.convert_code_tags_to_triple_backticks(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".markdown_xss_attempt" do
+    let(:legacy_markdown_xss_attempt) do
+      lambda do |markdown|
+        markdown.gsub(MarkdownProcessor::Parser::CODE_BLOCKS_REGEX, "")
+          .match?(Regexp.union(MarkdownProcessor::Parser::BAD_XSS_REGEX))
+      end
+    end
+
+    let(:parser) { MarkdownProcessor::Parser.new("") }
+
+    let(:edge_cases) do
+      [
+        "", "plain text", "src='data", "src=\"&\"", "SRC='DATA", "src='DatA:text/html;base64:xxxx'", "src= 'data",
+        "src='dat", "src=`data", "src=", "rc='data", "ſrc='data", "ſRC=\"&", "srcſ='data", "data:text/html,",
+        "DATA:TEXT/HTML;", "data:text/html", "data:text/html ,", "```const data = 'data:text/html';```",
+        "```\n src='data \n```", "`` src='data ``", "` src='data `", "~~~\n src='data \n~~~",
+        "```\n  code block 1\n```\n\nsrc='data\n\n```\n  code block 2\n```\n", "sr`x`c='data", "src=``x``'data",
+        "src=~~~x~~~\"&", "data:```x```text/html;", "````src='data````", "````src='data", "~~src='data~~",
+        "~~~~src='data~~~", "``` x `` src='data", "`` x ` src='data `", "`unclosed src='data", "ſ`x`rc='data",
+        "`ſ`rc='data", "日本語 src='データ", "😀src='data😀", "\r\n`x`\r\nsrc='&"
+      ]
+    end
+
+    def expect_parser_check(parser, input, expected, message)
+      if expected
+        expect { parser.catch_xss_attempts(input) }.to raise_error(ArgumentError), message
+      else
+        expect { parser.catch_xss_attempts(input) }.not_to raise_error, message
+      end
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_markdown_xss_attempt.call(input)
+        expect(described_class.markdown_xss_attempt(input)).to eq(expected), input.inspect
+        expect_parser_check(parser, input, expected, input.inspect)
+      end
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so the parser keeps Ruby semantics" do
+      input = "src='data"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.markdown_xss_attempt(other)).to be_nil
+        expect { parser.catch_xss_attempts(other) }.to raise_error(ArgumentError)
+      end
+      expect { parser.catch_xss_attempts("`#{input}`".b) }.not_to raise_error
+
+      expect(ForemNative::Native.markdown_xss_attempt("plain\xFF")).to be_nil
+      expect { parser.catch_xss_attempts("plain\xFF") }.to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["src='data", "SrC=\"&", "ſrc='", "data:text/html,", "DATA:TEXT/HTML;", "src", "ſ", "rc", "=", "'",
+                "\"", "data", "&", ":", "text/html", ";", "`", "``", "```", "~~~", " ", "\n", "\r\n", "x", "é",
+                "🚀", "日本"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..30)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_markdown_xss_attempt.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.markdown_xss_attempt(sample)).to eq(expected), message
+        expect_parser_check(parser, sample, expected, message)
+      end
+    end
+  end
+
+  describe ".strip_default_image_alt_text" do
+    let(:legacy_strip_default_image_alt_text) do
+      ->(content) { content.gsub(/!\[Image Description\]/i, "![ ]") }
+    end
+
+    let(:parsed_content) do
+      ->(content) { MarkdownProcessor::Parser.new(content).instance_variable_get(:@content) }
+    end
+
+    let(:edge_cases) do
+      [
+        "", "![", "![Image Description](x.png)", "![image description]", "![IMAGE DESCRIPTION]![Image Description]",
+        "!![Image Description]", "![Image Description", "![Image  Description]", "![Image Deſcription](a)",
+        "![Image DeſſCription]", "![ Image Description]", "!\\[Image Description]", "日本![iMaGe dEsCrIpTiOn]🚀",
+        "![Image Description]]", "[![Image Description](a)](b)", "![Image Descriptions]", "![Image\nDescription]",
+        "![Image Descriptioñ]", "![ImageKescription]", "![İmage Description]", "![ımage Description]",
+        "x\r\n![Image Description](a)\r\n![alt](b)\n"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      edge_cases.each do |input|
+        expected = legacy_strip_default_image_alt_text.call(input)
+        expect(described_class.strip_default_image_alt_text(input)).to eq(expected), input.inspect
+        expect(parsed_content.call(input)).to eq(expected), input.inspect
+      end
+    end
+
+    it "treats a nil body as empty like the legacy initializer" do
+      expect(parsed_content.call(nil)).to eq("")
+    end
+
+    it "declines non-UTF-8, String subclasses, and invalid bytes so the parser keeps Ruby semantics" do
+      input = "![Image Description](x)"
+
+      [input.b, input.dup.force_encoding(Encoding::US_ASCII), ActiveSupport::SafeBuffer.new(input)].each do |other|
+        expect(described_class.strip_default_image_alt_text(other)).to be_nil
+        expect(parsed_content.call(other)).to eq("![ ](x)")
+      end
+
+      expect(ForemNative::Native.strip_default_image_alt_text("#{input}\xFF")).to be_nil
+      expect { MarkdownProcessor::Parser.new("#{input}\xFF") }.to raise_error(ArgumentError, /invalid byte sequence/)
+    end
+
+    it "returns a new mutable UTF-8 String, like gsub, whether or not anything matched" do
+      ["no default alt text".freeze, "![Image Description](x)".freeze].each do |input|
+        result = described_class.strip_default_image_alt_text(input)
+
+        expect(result).to eq(legacy_strip_default_image_alt_text.call(input))
+        expect(result).not_to equal(input)
+        expect(result).not_to be_frozen
+        expect(result.encoding).to eq(Encoding::UTF_8)
+        expect { result << "!" }.not_to(change { input })
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["![", "!", "[", "]", "![Image Description]", "Image", "image", "IMAGE", "iMaGe", " ", "Description",
+                "DESCRIPTION", "Deſcription", "Descriptio", "description]", "ſ", "s", "S", "(x)", "\n", "\r\n",
+                "é", "🚀", "日本", "Image Description]"]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..30)) { tokens.sample(random: rng) }.join
+
+        expected = legacy_strip_default_image_alt_text.call(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(described_class.strip_default_image_alt_text(sample)).to eq(expected), message
+        expect(parsed_content.call(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".cloudflare_image_url" do
+    let(:legacy_cloudflare_image_url) do
+      lambda do |domain, directory, width, height, fit, img_src, src|
+        template = Addressable::Template.new("https://{domain}/{directory}/image/{options*}/{src}")
+        options = { width: width, height: height, fit: fit, gravity: "auto" }
+        options[:format] = "auto" unless img_src&.match?(/\.(gif|webp)(\?.*)?$/i)
+        template.expand(domain: domain, directory: directory, options: options, src: src).to_s
+      end
+    end
+
+    let(:domain) { "images.example.com" }
+
+    let(:optimizer_cloudflare) do
+      lambda do |img_src, **kwargs|
+        allow(ApplicationConfig).to receive(:[]).and_call_original
+        allow(ApplicationConfig).to receive(:[]).with("CLOUDFLARE_IMAGES_DOMAIN").and_return(domain)
+        Images::Optimizer.cloudflare(img_src, **kwargs)
+      end
+    end
+
+    let(:edge_cases) do
+      [
+        nil, "", "https://i.imgur.com/fKYKgo4.png", "https://x.com/a.gif", "https://x.com/a.GIF?w=1", "a.webp",
+        "https://x.com/a.WebP?", "https://x.com/a.gif\nmore", "https://x.com/a.gif\r\n", "https://x.com/a.gifv",
+        "https://x.com/a.gif#frag", "https://x.com/agif", "a b/c?d=e&f=g#h", "https://x.com/é.png", "ñ~-._!*'()",
+        "https://x.com/a.ġif", "\u02FF", "https://images.example.com/cdn-cgi/image/width=1/https%3A%2F%2Fa.com%2Fb.png"
+      ]
+    end
+
+    it "matches the legacy Ruby reference across edge cases" do
+      [nil, "", "media2.dev.to", "a:b@c"].product([nil, 1000, -5, "880", ""], %w[cover scale-down]) do |dom, w, fit|
+        edge_cases.each do |img_src|
+          expected = legacy_cloudflare_image_url.call(dom, "cdn-cgi", w, 420, fit, img_src, img_src)
+          actual = described_class.cloudflare_image_url(dom, "cdn-cgi", w, 420, fit, img_src, img_src)
+          expect(actual).to eq(expected), [dom, w, fit, img_src].inspect
+        end
+      end
+    end
+
+    it "keeps Images::Optimizer.cloudflare output identical, including nested Cloudflare URLs" do
+      kwarg_sets = [{ width: 821, height: 505, crop: "limit" }, { width: 821, crop: "crop" }, {}]
+      edge_cases.product(kwarg_sets) do |img_src, kwargs|
+        fit = kwargs[:crop] == "crop" ? "cover" : "scale-down"
+        src = img_src&.start_with?("https://#{domain}/cdn-cgi/image") ? "https://a.com/b.png" : img_src
+        expected = legacy_cloudflare_image_url.call(domain, "cdn-cgi", kwargs[:width], kwargs[:height], fit, img_src,
+                                                    src)
+        expect(optimizer_cloudflare.call(img_src, **kwargs)).to eq(expected), [img_src, kwargs].inspect
+      end
+    end
+
+    it "declines values Addressable would convert or normalize so Images::Optimizer keeps Ruby semantics" do
+      [
+        [1000.0, "https://x.com/a.png"], [:wide, "https://x.com/a.png"], [2**64, "https://x.com/a.png"],
+        [1, "https://x.com/e\u0301.png"], [1, "https://x.com/日本.png"], [1, "https://x.com/😀.gif"],
+        [1, "https://x.com/a.png".b], [1, "https://x.com/\xFF.png"]
+      ].each do |width, img_src|
+        expect(described_class.cloudflare_image_url(domain, "cdn-cgi", width, 1, "cover", img_src, img_src)).to be_nil
+
+        next unless img_src.valid_encoding?
+
+        expected = legacy_cloudflare_image_url.call(domain, "cdn-cgi", width, nil, "scale-down", img_src, img_src)
+        expect(optimizer_cloudflare.call(img_src, width: width)).to eq(expected), [width, img_src].inspect
+      end
+    end
+
+    it "accepts ActiveSupport::SafeBuffer sources like Addressable" do
+      img_src = ActiveSupport::SafeBuffer.new("https://x.com/a b.gif")
+      expected = legacy_cloudflare_image_url.call(domain, "cdn-cgi", 1, 2, "cover", img_src, img_src)
+
+      expect(described_class.cloudflare_image_url(domain, "cdn-cgi", 1, 2, "cover", img_src, img_src)).to eq(expected)
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["https://", "x.com", "/", ".", "gif", "GIF", "webp", "WeBp", ".gif", ".webp", ".GiF", ".WEBP", "png",
+                "?", "#", "&", "=", " ", "%", "+", "\n", "\r", "~", "-", "_", "é", "ñ", "\u02FF", "\u0300", "日本",
+                "🚀", "a", "Z", "9", ":", "@"]
+      values = [nil, "", 0, 1000, -1, "880", "auto", "a b"]
+
+      1_000.times do |iteration|
+        img_src = Array.new(rng.rand(1..12)) { tokens.sample(random: rng) }.join
+        src = rng.rand < 0.1 ? nil : img_src
+        args = [[nil, "", "media2.dev.to", "a:b"].sample(random: rng), %w[cdn-cgi dynamic].sample(random: rng),
+                values.sample(random: rng), values.sample(random: rng), %w[cover scale-down].sample(random: rng),
+                img_src, src]
+
+        expected = legacy_cloudflare_image_url.call(*args)
+        actual = described_class.cloudflare_image_url(*args)
+        message = "iteration #{iteration}: #{args.inspect}"
+        if img_src.match?(/[\u0300-\u{10FFFF}]/)
+          expect(actual).to be_nil, message
+        else
+          expect(actual).to eq(expected), message
+        end
+
+        kwargs = { width: args[2], height: args[3], crop: args[4] == "cover" ? "crop" : "limit" }
+        expect(optimizer_cloudflare.call(img_src, **kwargs))
+          .to eq(legacy_cloudflare_image_url.call(domain, "cdn-cgi", *args[2..4], img_src, img_src)), message
+      end
+    end
+  end
+
+  describe ".normalize_url" do
+    let(:legacy_normalize_url) { ->(url) { Addressable::URI.parse(url).normalize.to_s } }
+
+    let(:edge_cases) do
+      [
+        "https://media2.dev.to/dynamic/image/quality=100/https://dev-to-uploads.s3.amazonaws.com/uploads/logo.png",
+        "https://media2.dev.to/image/width=190/https%3A%2F%2Fa.com%2Flogo.png", "/assets/12-abc123.png",
+        "HTTPS://Example.COM", "http://a.com?x=1", "https://a.com./x", "https://a.com../x", "https://./x",
+        "https://a.com:443/x", "http://a.com:080/x", "http://a.com:/x", "http://a.com:0/x", "http://a.com:08080/x",
+        "http://a.com:443/x", "/a%41%2f%7e%25%zz%", "/a\"b<c>{d}|e^`\\", "/a[b]", "/a%3F%23", "/a?b;c&d=%3d&e+f%2bg%2B",
+        "/a?%252b%25", "/a?", "/a?&", "/a?%26", "/a#", "/a#b#c?/%41", "/a?#b", "https://my_bucket.s3.amazonaws.com/a.png"
+      ]
+    end
+
+    it "matches Addressable normalization across edge cases" do
+      edge_cases.each do |url|
+        actual = described_class.normalize_url(url)
+        expect(actual).to eq(legacy_normalize_url.call(url)), url.inspect
+        expect(actual.encoding).to eq(Encoding::UTF_8)
+      end
+    end
+
+    it "declines URLs whose normalization needs Addressable" do
+      [
+        "", "relative.png", "//cdn.example.com/a.png", "ftp://a.com/x", "feed:http://a.com", "data:image/png;base64,A",
+        "https://user@a.com/x", "https://[::1]/x", "https:///x", "https:/a.com/x", "https://a b.com/x",
+        "https://a.com/ x", "https://a.com/x\n", "https://www.火.dev/IMAGE.png", "https://a.com/%C3%A9",
+        "https://a.com/x?%80", "https://a.com:12a/x", "https://a.com/./x", "https://a.com/x/..", "/%2E%2E/x",
+        "https://a%41.com/x", "https://a.com/x".encode("UTF-16LE"), "https://a.com/\xFF",
+        ActiveSupport::SafeBuffer.new("https://a.com/x"), nil
+      ].each do |url|
+        expect(described_class.normalize_url(url)).to be_nil, url.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      prefixes = ["https://a.com", "http://Ex.ample.com:8080", "/", "https://media2.dev.to", "HTTPS://Dev.TO.", ""]
+      tokens = ["/", "//", "?", "#", "&", ";", "=", "+", "%", "%2b", "%2B", "%2F", "%41", "%7E", "%25", "%3A",
+                "%20", "%3F", "%23", "%26", "%00", "%zz", "%4", ".", "..", ":", ":443", ":0", "@", "a", "B", "9", "-",
+                "_", "~", "!", "$", "'", "(", ")", "*", ",", "[", "]", "\"", "<", ">", "{", "}", "|", "\\", "^", "`",
+                ".com", "png"]
+      accepted = 0
+
+      10_000.times do |iteration|
+        url = prefixes.sample(random: rng) + Array.new(rng.rand(1..12)) { tokens.sample(random: rng) }.join
+        actual = described_class.normalize_url(url)
+        next if actual.nil?
+
+        accepted += 1
+        expect(actual).to eq(legacy_normalize_url.call(url)), "iteration #{iteration}: #{url.inspect}"
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+    end
+  end
+
+  describe ".join_url" do
+    let(:legacy_join_url) { ->(base, uri) { Addressable::URI.parse(base).join(uri).normalize.to_s } }
+
+    let(:edge_cases) do
+      [
+        ["https://dev.to", ""], ["https://dev.to", "terms"], ["https://dev.to", "/terms"],
+        ["https://dev.to", "?a=1"], ["https://dev.to", "#x"], ["https://dev.to", "x?y#z"], ["https://dev.to", "/x?"],
+        ["https://dev.to", "/x#"], ["https://dev.to", "/a:b"], ["https://dev.to", "/a//b"],
+        ["https://dev.to", "/t/c%2B%2B/page/2"], ["https://dev.to", "ben/comment/1abc"],
+        ["https://dev.to", "/ben/my-post-1abc#comment-2xyz"], ["https://dev.to", "/enter?state=new-user"],
+        ["http://localhost:3000", "/a?b"], ["https://Dev.To.", "terms"], ["HTTPS://dev.to:443", "x"],
+        ["https://community.example.com", "/sitemap-index.xml"]
+      ]
+    end
+
+    it "matches Addressable join + normalization across edge cases" do
+      edge_cases.each do |base, uri|
+        actual = described_class.join_url(base, uri)
+        expect(actual).to eq(legacy_join_url.call(base, uri)), [base, uri].inspect
+        expect(actual.encoding).to eq(Encoding::UTF_8)
+      end
+    end
+
+    it "declines joins whose resolution or normalization needs Addressable" do
+      [
+        ["https://dev.to/base", "x"], ["https://dev.to?q", "x"], ["https://dev.to#f", "x"], ["https://", "x"],
+        ["ftp://dev.to", "x"], ["dev.to", "x"], ["https://dev.to", "//x.com/a"], ["https://dev.to", "https://other.com/A"],
+        ["https://dev.to", "a:b"], ["https://dev.to", "/a/../b"], ["https://dev.to", "a/./b"], ["https://dev.to", ".."],
+        ["https://dev.to", "%2E%2E/x"], ["https://dev.to", "/a b"], ["https://dev.to", "/café"],
+        ["https://user@dev.to", "x"], ["https://dev.to", "/x".encode("UTF-16LE")], ["https://dev.to", "/\xFF"],
+        ["https://dev.to", ActiveSupport::SafeBuffer.new("/x")], ["https://dev.to", Addressable::URI.parse("/x")],
+        ["https://dev.to", nil], [nil, "/x"]
+      ].each do |base, uri|
+        expect(described_class.join_url(base, uri)).to be_nil, [base, uri].inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      bases = ["https://dev.to", "http://localhost:3000", "HTTPS://Dev.TO.", "https://a.com:8080", "http://x.dev:80"]
+      tokens = ["/", "//", "?", "#", "&", ";", "=", "+", "%", "%2b", "%2B", "%2F", "%41", "%7E", "%25", "%3A", "%20",
+                "%3F", "%23", "%2E", "%zz", ".", "..", ":", "@", "a", "B", "9", "-", "_", "~", "!", "$", "'", "(", ")",
+                "*", ",", "[", "]", "\"", "<", ">", "{", "}", "|", "\\", "^", "`", "comment", "t", "page"]
+      accepted = 0
+
+      10_000.times do |iteration|
+        base = bases.sample(random: rng)
+        uri = Array.new(rng.rand(1..12)) { tokens.sample(random: rng) }.join
+        actual = described_class.join_url(base, uri)
+        next if actual.nil?
+
+        accepted += 1
+        expect(actual).to eq(legacy_join_url.call(base, uri)), "iteration #{iteration}: #{[base, uri].inspect}"
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+    end
+  end
+
+  describe ".quickie_title_html" do
+    let(:legacy_quickie_title_html) do
+      lambda do |title, truncate_for_feed|
+        processed_title = truncate_for_feed ? title.split("\n").first(6).join("\n") : title.dup
+        processed_title.gsub!(/\n\s*\n/, "</p><p class=\"quickie-paragraph\">")
+        processed_title.gsub!("\n", "<br>")
+        if processed_title.include?("<br>") || processed_title.include?("</p><p")
+          processed_title = "<p class=\"quickie-paragraph\">#{processed_title}</p>"
+          processed_title.gsub!("<p class=\"quickie-paragraph\"></p>", "")
+          processed_title.gsub!(%r{<p class="quickie-paragraph">\s*</p>}, "")
+          processed_title.gsub!(/<p class="quickie-paragraph">\s+/, "<p class=\"quickie-paragraph\">")
+          processed_title.gsub!(%r{\s+</p>}, "</p>")
+        end
+        processed_title += '<span class="quickie-read-more">...read more</span>' if truncate_for_feed
+        processed_title.gsub(%r{https?://[^\s<>"{}|\\^`\[\]]+}) do |url|
+          clean_url = url.gsub(%r{^https?://}, "").gsub(/^www\./, "").chomp("/")
+          display_url = clean_url.length > 25 ? "#{clean_url[0..21]}..." : clean_url
+          "<span style=\"text-decoration: underline;\">#{display_url}</span>"
+        end
+      end
+    end
+
+    let(:edge_cases) do
+      [
+        "", "Hello world", "a\nb", "a\n\nb", "a\n \t\n \n b", "a\r\nb", "a\r\n\r\nb", "\n\n", "\n\nhi\n\n", "  \n  ",
+        "a\n \nb", "a\n \n\u0085b", "a\v\n\f\nb", "x<br>y", "x </p>", "x </p><p y",
+        "<p class=\"quickie-paragraph\"></p>\nx", "<p class=\"quickie-paragraph\">  </p></p>\n",
+        "see https://www.example.com/ now", "http://abcdefghijklmnopqrstuvwxyz.com", "http:// x", "httpx://y",
+        "hhttps://a", "http:///", "https://www.", "https://a.dev\nnext", "https://a.dev/x?q=1&b=2#f\"quoted\"",
+        "https://例え.テスト/日本語のパスはとても長いのでここで切り詰められます", "🎉 launch day!\n\nhttps://dev.to/🎉",
+        "1\n2\n3\n4\n5\n6\n7\n8\n9", "a\n\n\n\n\n\n\n\n\n", "\n\n\n\n\n\n\n\n", "\n\na\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng"
+      ]
+    end
+
+    it "matches the legacy title_finalized and truncate_title_for_feed pipelines across edge cases" do
+      edge_cases.product([false, true]) do |title, truncate_for_feed|
+        actual = described_class.quickie_title_html(title, truncate_for_feed: truncate_for_feed)
+        expect(actual).to eq(legacy_quickie_title_html.call(title, truncate_for_feed)),
+                          [title, truncate_for_feed].inspect
+        expect(actual.encoding).to eq(Encoding::UTF_8)
+      end
+    end
+
+    it "declines titles that are not valid UTF-8 Strings" do
+      ["x\n\xC3\xA9".b, "\xFF\nhttp://a", "a\nb".encode("UTF-16LE"), ActiveSupport::SafeBuffer.new("a\nb"), nil,
+       :title].each do |title|
+        expect(described_class.quickie_title_html(title)).to be_nil, title.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      pieces = ["\n", "\n", "\r\n", " ", "\t", "\v", "\f", "\r", " ", " ", "a", "word", "日本", "🎉", "é",
+                "http", "https://", "http://", "www.", "/", "<br>", "</p>", "<p", "</p><p",
+                "<p class=\"quickie-paragraph\">", "<p class=\"quickie-paragraph\"></p>", "example.com",
+                "abcdefghijklmnopqrstuvwxyz", "\"", "<", ">", "[", "]", "{", "|", "\\", "^", "`", "?q=1&b=2", "#f",
+                "s", ":", "hhttp"]
+
+      truncate_modes = [false, true].freeze
+
+      1_000.times do
+        title = Array.new(rng.rand(1..30)) { pieces.sample(random: rng) }.join
+        truncate_modes.each do |truncate_for_feed|
+          expect(described_class.quickie_title_html(title, truncate_for_feed: truncate_for_feed))
+            .to eq(legacy_quickie_title_html.call(title, truncate_for_feed)), [title, truncate_for_feed].inspect
+        end
+      end
+    end
+  end
+
+  describe ".host_without_www" do
+    let(:legacy_host_without_www) do
+      lambda do |url|
+        url = url.strip
+        url = "http://#{url}" if Addressable::URI.parse(url).scheme.nil?
+        Addressable::URI.parse(url).host.downcase.delete_prefix("www.")
+      end
+    end
+    let(:helper_host) { Object.new.extend(ArticlesHelper) }
+
+    it "matches the Addressable host extraction across edge cases" do
+      [
+        "https://www.example.com", "https://www.EXAMPLE.COM", "https://www.medium.com", "https://premedium.com",
+        "www.example.com", " www.example.com ", "\0\t\vwww.a.com/x \r\n\0", "http://a.com:/x", "https://a.com#frag",
+        "a.com?q=1:2", "a.com/b:c", "HTTPS://WwW.medium.com/@user/post", "https://a.com:080", "https://www.www.a.com",
+        "git+ssh://Host.example.org/repo", "https://dev.to/ben/my-post-1abc?utm_source=x#comment"
+      ].each do |url|
+        actual = described_class.host_without_www(url)
+        expect(actual).to eq(legacy_host_without_www.call(url)), url.inspect
+        expect(actual.encoding).to eq(Encoding::UTF_8)
+      end
+    end
+
+    it "declines URLs that need Addressable and keeps the helper's legacy result" do
+      [
+        "", "a.com:8080", "http:a.com", "1http://a.com", "http://", "/path", "::1", "//a.com:x", "https://user@a.com",
+        "https://[::1]/x", "https://a.com:1a", "https://a.com:%31", "https://a<b.com", "https://exämple.com",
+        "https://ÉXAMPLE.com", "https://a.com/\u{1f600}", " https://a.com/x".encode("UTF-16LE"),
+        "https://a.com/\xFF", ActiveSupport::SafeBuffer.new("https://a.com"), nil
+      ].each do |url|
+        expect(described_class.host_without_www(url)).to be_nil, url.inspect
+      end
+      expect(helper_host.get_host_without_www("https://user@WWW.Medium.com")).to eq("Medium")
+      expect(helper_host.get_host_without_www(" https://www.Éxample.com ")).to eq("éxample.com")
+      expect { helper_host.get_host_without_www("a.com:8080") }.to raise_error(NoMethodError)
+      expect { helper_host.get_host_without_www("1http://a.com") }.to raise_error(Addressable::URI::InvalidURIError)
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["http", "https", "HTTP", "git+ssh", "1x", "www.", "WWW.", "Example", "dev.to", "medium.com", "a", "b-c",
+                "_", "%41", ":", "//", "/", "?", "#", "@", "[", "]", "::1", "80", "x", "<", ">", "{", "\"", "\\", "|",
+                "`", " ", "\t", "\n", "\0", "é", "\u{1f600}", ".", "+", "-", "=", "&", ";", "~", "!", "(", ","]
+      accepted = 0
+
+      20_000.times do |iteration|
+        url = Array.new(rng.rand(1..12)) { tokens.sample(random: rng) }.join
+        actual = described_class.host_without_www(url)
+        next if actual.nil?
+
+        accepted += 1
+        expected = legacy_host_without_www.call(url)
+        expect(actual).to eq(expected), "iteration #{iteration}: #{url.inspect}"
+        expect(helper_host.get_host_without_www(url)).to eq(expected == "medium.com" ? "Medium" : expected)
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+    end
+  end
+
+  describe ".content_includes_title" do
+    let(:legacy_content_includes_title) do
+      ->(content, title) { content.gsub(/[[:space:]]/, " ").include?(title.delete("…")) }
+    end
+    let(:feed_item_class) do
+      Class.new do
+        attr_reader :url, :title, :content
+
+        def initialize(url:, title:, content:, categories: nil)
+          @url = url
+          @title = title
+          @content = content
+          @categories = categories
+        end
+
+        def [](field)
+          instance_variable_get(:"@#{field}")
+        end
+      end
+    end
+    let(:medium_reply?) do
+      lambda do |content, title, categories: nil|
+        item = feed_item_class.new(url: " https://Medium.com/@user/reply-1 ", title: title, content: content,
+                                   categories: categories)
+        Feeds::CheckItemMediumReply.call(item)
+      end
+    end
+
+    it "matches the whitespace-normalized include? check across edge cases" do
+      [
+        ["", ""], ["anything", ""], ["", "a"], ["anything", "……"], ["<p>Hello world</p>", "Hello world"],
+        ["<p>Hello world</p>", "Goodbye"], ["I think this is right", "I think…"], ["abc", "a…b…c"],
+        ["I think…", "I think… really"], ["I think…", "I think"], ["Hello\nworld", "Hello world"],
+        ["Hello\r\nworld", "Hello world"], ["Hello\r\nworld", "Hello  world"], ["Hello\u00A0world", "Hello world"],
+        ["a\u2028b\u0085c\u3000d\u1680e\u202Ff\u205Fg", "a b c d e f g"], ["Hello\nworld", "Hello\nworld"],
+        ["Hello\u00A0world", "Hello\u00A0world"], ["tab\there", "\t"], ["a\u200Bb", "a b"], ["a\u200Bb", "a\u200Bb"],
+        ["a\u180Eb", "a b"], ["日本語\nのタイトル 🎉", "日本語 のタイトル 🎉"], ["日本語のタイトル", "タイトル🎉"]
+      ].each do |content, title|
+        expected = legacy_content_includes_title.call(content, title)
+        expect(described_class.content_includes_title(content, title)).to be(expected), [content, title].inspect
+        expect(medium_reply?.call(content, title)).to be(expected)
+      end
+      expect(medium_reply?.call("Hello world", "Hello world", categories: ["dev"])).to be(false)
+    end
+
+    it "declines non-UTF-8 and invalid strings and keeps the service's legacy result" do
+      [
+        [nil, "a"], ["a", nil], ["a\xFFb", "a"], ["a", "\xFF"], ["ab".encode("UTF-16LE"), "a"], ["ab".b, "a"],
+        ["ab", "a".encode("US-ASCII")], [ActiveSupport::SafeBuffer.new("ab"), "a"], [:ab, "a"]
+      ].each do |content, title|
+        expect(described_class.content_includes_title(content, title)).to be_nil, [content, title].inspect
+      end
+      expect(medium_reply?.call("Hello\nworld", "Hello world".encode("US-ASCII"))).to be(true)
+      expect(medium_reply?.call("ab".b, "a".b)).to be(true)
+      expect { medium_reply?.call(nil, "a") }.to raise_error(NoMethodError)
+      expect { medium_reply?.call("a\xFFb", "a") }.to raise_error(ArgumentError)
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["a", "b", "Hello", "world", " ", "  ", "\n", "\r\n", "\t", "\v", "\f", "\u0085", "\u00A0", "\u1680",
+                "\u2000", "\u200A", "\u200B", "\u2028", "\u202F", "\u205F", "\u3000", "…", "...", "<p>", "</p>",
+                "é", "日本", "\u{1F600}", "-", "."]
+      positives = 0
+
+      1_000.times do |iteration|
+        content = Array.new(rng.rand(1..16)) { tokens.sample(random: rng) }.join
+        title = if rng.rand < 0.5
+                  start = rng.rand(content.length)
+                  content[start, rng.rand(1..8)].gsub(/[[:space:]]/) { rng.rand < 0.8 ? " " : _1 }
+                else
+                  Array.new(rng.rand(1..4)) { tokens.sample(random: rng) }.join
+                end
+        title = title.chars.flat_map { |char| rng.rand < 0.1 ? [char, "…"] : [char] }.join
+
+        expected = legacy_content_includes_title.call(content, title)
+        positives += 1 if expected
+        message = "iteration #{iteration}: #{[content, title].inspect}"
+        expect(described_class.content_includes_title(content, title)).to be(expected), message
+        expect(medium_reply?.call(content, title)).to be(expected)
+      end
+      expect(positives).to be_between(200, 800)
+    end
+  end
+
+  describe ".subforem_request_domain" do
+    let(:legacy_subforem_request_domain) do
+      lambda do |raw_domain|
+        parsed_host = begin
+          URI.parse(raw_domain).host
+        rescue StandardError
+          nil
+        end
+        parsed_host.presence ||
+          raw_domain.gsub(%r{\Ahttps?://}, "").split("/").first&.split(":")&.first.presence || raw_domain
+      end
+    end
+    let(:middleware) { Middlewares::SetSubforem.new(->(_env) { [200, {}, []] }) }
+
+    it "matches the URI.parse domain extraction across edge cases" do
+      [
+        "dev.to", "DEV.to", "community.example.com", "localhost", "localhost:3000", "dev.to:443", "dev.to:",
+        "127.0.0.1:3000", "1a:2", "a-b.c-d:0", ".:1", "...", "-", "dev.to".b, "dev.to:3000".b,
+        "dev.to".encode("US-ASCII")
+      ].each do |raw|
+        actual = described_class.subforem_request_domain(raw)
+        expect(actual).to eq(legacy_subforem_request_domain.call(raw)), raw.inspect
+        expect(actual.encoding).to eq(raw.encoding)
+      end
+      host = +"dev.to"
+      expect(described_class.subforem_request_domain(host)).to equal(host)
+    end
+
+    it "declines domains that need URI.parse and keeps the middleware's legacy result" do
+      [
+        "", " ", ":3000", "https://dev.to", "http://dev.to:3000/x", "dev.to/path", "dev.to:443:1", "dev.to:x",
+        " dev.to", "dev_to", "user@example.com", "[::1]:3000", "dév.to", "dev.to\n", "dev.to".encode("UTF-16LE"),
+        ActiveSupport::SafeBuffer.new("dev.to"), nil, ["dev.to"]
+      ].each do |raw|
+        expect(described_class.subforem_request_domain(raw)).to be_nil, raw.inspect
+      end
+      expect(middleware.__send__(:legacy_request_domain, "https://Override.example.com/x"))
+        .to eq("Override.example.com")
+      expect(middleware.__send__(:legacy_request_domain, ":3000")).to eq(":3000")
+      expect(middleware.__send__(:legacy_request_domain, "http:/a.com")).to eq("http")
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["dev", "to", "DEV", "example", "com", "localhost", "a", "b-c", "1", "443", "3000", ".", ".", "-", ":",
+                ":", "//", "/", "http", "https", "@", "_", "[", "]", " ", "\n", "é", "%41", "?", "#", "+"]
+      accepted = 0
+
+      20_000.times do |iteration|
+        raw = Array.new(rng.rand(1..6)) { tokens.sample(random: rng) }.join
+        actual = described_class.subforem_request_domain(raw)
+        next if actual.nil?
+
+        accepted += 1
+        expected = legacy_subforem_request_domain.call(raw)
+        expect(actual).to eq(expected), "iteration #{iteration}: #{raw.inspect}"
+        expect(middleware.__send__(:legacy_request_domain, raw)).to eq(expected)
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+    end
+  end
+
+  describe ".subforem_subdomain_host" do
+    let(:legacy_subforem_subdomain_host) do
+      ->(host, sld, tld) { !(host =~ /^([^.]+)\.#{sld}\.#{tld}$/).nil? }
+    end
+
+    it "matches the interpolated Regexp across edge cases" do
+      [
+        ["dev.to", "dev", "to"], ["www.dev.to", "dev", "to"], ["a.b.dev.to", "dev", "to"], ["xdev.to", "dev", "to"],
+        ["a.dev.to", "dev", "to"], ["a.DEV.to", "dev", "to"], ["a.bbc.co.uk", "bbc", "co.uk"],
+        ["a.bbc.coxuk", "bbc", "co.uk"], ["a.bbc.co-uk", "bbc", "co.uk"], [".dev.to", "dev", "to"],
+        ["a.dev.to.", "dev", "to"], ["a.devxto", "dev", "to"], ["a-b.my-site.io", "my-site", "io"],
+        ["", "dev", "to"], ["community.example.com".b, "example", "com"]
+      ].each do |host, sld, tld|
+        expect(described_class.subforem_subdomain_host(host, sld, tld))
+          .to eq(legacy_subforem_subdomain_host.call(host, sld, tld)), [host, sld, tld].inspect
+      end
+    end
+
+    it "declines hosts and labels that need the Regexp" do
+      [
+        ["a.dev.to", "", "to"], ["a.dev.to", "dev", ""], ["a.dev.to", "d.v", "to"], ["a.dev.to", "de*", "to"],
+        ["a.dev.to", "dev", "t+"], ["a.dev.to\n", "dev", "to"], ["a b.dev.to", "dev", "to"],
+        ["a_b.dev.to", "dev", "to"], ["ä.dev.to", "dev", "to"], ["a.dev.to".encode("UTF-16LE"), "dev", "to"],
+        [nil, "dev", "to"], ["a.dev.to", nil, "to"], ["a.dev.to", "dev", :to]
+      ].each do |host, sld, tld|
+        expect(described_class.subforem_subdomain_host(host, sld, tld)).to be_nil, [host, sld, tld].inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      labels = %w[dev to co uk bbc example com a b x my-site io DEV 1 -]
+      positives = 0
+
+      1_000.times do |iteration|
+        sld = labels.sample(random: rng)
+        tld = Array.new(rng.rand(1..2)) { labels.sample(random: rng) }.join(".")
+        host = Array.new(rng.rand(1..5)) { (labels + [sld, tld, "", "x"]).sample(random: rng) }.join(".")
+        host = [host, "#{labels.sample(random: rng)}.#{sld}.#{tld}"].sample(random: rng)
+        actual = described_class.subforem_subdomain_host(host, sld, tld)
+        expect(actual).to eq(legacy_subforem_subdomain_host.call(host, sld, tld)),
+                          "iteration #{iteration}: #{[host, sld, tld].inspect}"
+        positives += 1 if actual
+      end
+      expect(positives).to be_between(200, 800)
+    end
+  end
+
+  describe ".original_host_valid" do
+    let(:legacy_original_host_valid) do
+      lambda do |host|
+        host_without_port = host.split(":").first
+        host_without_port.match?(Middlewares::RestoreOriginalHost::VALID_HOST_REGEXP) ||
+          host_without_port == "localhost"
+      end
+    end
+    let(:middleware) { Middlewares::RestoreOriginalHost.new(->(env) { [200, env, []] }) }
+
+    it "matches the host Regexp across edge cases" do
+      [
+        "mlh.forem.wtf", "sub-domain.example.com", "localhost", "localhost:3000", "DEV.TO", "dev.to:443", "a.bc",
+        "1.2.3.ab", "a.cd:x:y", "a.cd:", "a.b", "a.b2", "a.b-cd", "a..cd", "-a.cd", "a-.cd", "a.cd.", ".a.cd",
+        "a.c1d", "1.2.3.4", "xn--d1a.com", "LOCALHOST", "localhost.:", "a--b.cd", "ab", "invalid host",
+        "host\nname", "host;name", "http://host.com", "dev.to".b, "dev.to".encode("US-ASCII")
+      ].each do |host|
+        expect(described_class.original_host_valid(host)).to eq(legacy_original_host_valid.call(host)), host.inspect
+      end
+    end
+
+    it "declines hosts that need the legacy check and keeps the middleware's legacy result" do
+      ["", ":", ":::", ":3000", "\u212Aa.com", "a.co\u017F", "dév.to", "a.com:\xFF", "\xFF.com".b,
+       "dev.to".encode("UTF-16LE"), nil, :host].each do |host|
+        expect(described_class.original_host_valid(host)).to be_nil, host.inspect
+      end
+      expect(middleware.__send__(:valid_host?, "\u212Aa.com")).to be(true)
+      expect(middleware.__send__(:valid_host?, "dév.to")).to be(false)
+      expect(middleware.__send__(:valid_host?, ":3000")).to be(false)
+      expect { middleware.__send__(:valid_host?, ":::") }.to raise_error(NoMethodError)
+      expect { middleware.__send__(:valid_host?, "a.com:\xFF") }.to raise_error(ArgumentError)
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = ["dev", "to", "DEV", "forem", "com", "a", "b2", "1", "localhost", "xn", "wtf", ".", ".", ".", "-", "-",
+                ":", "443", " ", "_", "/", ";", "\n", "é"]
+      positives = 0
+
+      1_000.times do |iteration|
+        host = if rng.rand < 0.3
+                 Array.new(rng.rand(1..3)) { %w[dev forem mlh sub-domain a1 DEV].sample(random: rng) }.join(".")
+               else
+                 Array.new(rng.rand(1..7)) { tokens.sample(random: rng) }.join
+               end
+        host = "#{host}.#{%w[to com wtf].sample(random: rng)}" if rng.rand < 0.4
+        host = "#{host}:#{rng.rand(1..65_535)}" if rng.rand < 0.2
+        actual = described_class.original_host_valid(host)
+        expected = begin
+          legacy_original_host_valid.call(host)
+        rescue NoMethodError, ArgumentError
+          nil
+        end
+        message = "iteration #{iteration}: #{host.inspect}"
+        if actual.nil?
+          expect(host.ascii_only? && !host.start_with?(":")).to be(false), message
+        else
+          expect(actual).to eq(expected), message
+          positives += 1 if actual
+        end
+        env = { "HTTP_HOST" => "practicaldev.herokuapp.com", "HTTP_FASTLY_ORIG_HOST" => host }
+        if expected.nil?
+          expect { middleware.call(env) }.to raise_error(NoMethodError), message
+        else
+          expect(middleware.call(env)[1]["HTTP_HOST"]).to eq(expected ? host : "practicaldev.herokuapp.com"), message
+        end
+      end
+      expect(positives).to be_between(200, 800)
+    end
+  end
+
+  describe ".inline_svg_icon (CrayonsHelper#crayons_icon_tag)" do
+    let(:view) do
+      Class.new do
+        include InlineSvg::ActionView::Helpers
+        include CrayonsHelper
+      end.new
+    end
+    let(:icon_names) do
+      root = Rails.root.join("app/assets/images")
+      Dir.glob(root.join("**/*.svg")).map { |path| path.delete_prefix("#{root}/").delete_suffix(".svg") }.sort
+    end
+    # The pre-ForemNative body of CrayonsHelper#crayons_icon_tag.
+    let(:legacy_crayons_icon_tag) do
+      lambda do |name, native: false, **opts|
+        name = name.to_s
+        icon_name = name.ends_with?(".svg") ? name : "#{name}.svg"
+        icon_class = ["crayons-icon", ("crayons-icon--default" if native), opts.delete(:class)].compact.join(" ")
+        opts[:width] ||= 24
+        opts[:height] ||= 24
+        view.inline_svg_tag(icon_name, aria: true, class: icon_class, **opts)
+      end
+    end
+
+    # Title ids are random; make both renderers draw the same ids.
+    def with_fixed_title_ids
+      allow(InlineSvg::IdGenerator::Randomness).to receive(:call).and_return("fixed")
+      yield
+    end
+
+    it "matches inline_svg_tag for common icon options" do
+      with_fixed_title_ids do
+        [
+          ["small-medal", {}], ["x", { class: "pointer-events-none" }], ["twemoji/flag", { native: true }],
+          ["small-overflow-horizontal", { class: "pointer-events-none", title: "Menu" }],
+          [:search, { aria_hidden: true }], ["chevron-down", { width: 16, height: "16" }],
+          ["checkmark", { title: "Tom & \"Jerry\" <3 😀", class: "a & b" }], ["lock", { title: "" }],
+          ["external-link", { aria_hidden: false, title: nil }], ["copy", { aria_hidden: "false" }]
+        ].each do |name, opts|
+          expected = legacy_crayons_icon_tag.call(name, **opts.dup)
+          actual = view.crayons_icon_tag(name, **opts.dup)
+          expect(actual).to eq(expected), [name, opts].inspect
+          expect(actual).to be_html_safe
+        end
+      end
+    end
+
+    it "declines what needs Nokogiri and keeps the helper's legacy result" do
+      svg = "<svg viewBox=\"0 0 1 1\"></svg>\n"
+      expect(described_class.inline_svg_icon(svg, "c", "24", "24")).to eq(
+        "<svg viewBox=\"0 0 1 1\" role=\"img\" class=\"c\" width=\"24\" height=\"24\"></svg>\n",
+      )
+      expect(described_class.inline_svg_icon("<svg><title>t</title></svg>\n", "c", "24", "24")).to be_nil
+      [["c\"", "24", "24"], ["c\n", "24", "24"], ["c", 24, "24"], [nil, "24", "24"], ["c", "24", "\xFF"],
+       ["c", "24", "\xFF".b], ["c", "24", "24".encode("UTF-16LE")]].each do |args|
+        expect(described_class.inline_svg_icon(svg, *args)).to be_nil, args.inspect
+      end
+      expect(described_class.inline_svg_icon(svg, "c", "24", "24", title: "t")).to be_nil
+      expect(described_class.inline_svg_icon(svg, "c", "24", "24", aria_hidden: true)).to be_nil
+      with_fixed_title_ids do
+        [
+          ["x", { title: "a\rb" }], ["x", { style: "color: red" }], ["x", { width: 1.5 }], ["x", { aria_hidden: :yes }],
+          ["x", { data: { a: 1 } }], ["no-such-icon", {}], ["x", { class: "a\"b" }]
+        ].each do |name, opts|
+          expect(view.crayons_icon_tag(name, **opts.dup)).to eq(legacy_crayons_icon_tag.call(name, **opts.dup))
+        end
+      end
+      allow(InlineSvg.configuration).to receive(:custom_transformations).and_return(no_attribute: {})
+      expect(view.__send__(:native_crayons_icon_tag, "x.svg", "c", { width: 24, height: 24 })).to be_nil
+    end
+
+    it "passes differential equivalence across every icon and 1,000 generated option sets" do
+      rng = Random.new(424_242)
+      pieces = ["crayons-icon", "pointer-events-none", " ", "  ", "a", "Zz", "&", "&amp;", "<", ">", "\"", "'", "é",
+                "中", "😀", "\u00A0", "\u2028", "\t", "\n", "\r", "\u0001", "\u007F", "\u0085", "\uFFFE", "16", "24"]
+      word = -> { Array.new(rng.rand(1..4)) { pieces.sample(random: rng) }.join }
+      native_hits = 0
+
+      with_fixed_title_ids do
+        icon_names.each do |name|
+          expect(view.crayons_icon_tag(name)).to eq(legacy_crayons_icon_tag.call(name)), name
+          expect(view.crayons_icon_tag(name, title: name)).to eq(legacy_crayons_icon_tag.call(name, title: name)), name
+        end
+
+        1_000.times do |iteration|
+          name = icon_names.sample(random: rng)
+          opts = {}
+          opts[:native] = true if rng.rand < 0.2
+          opts[:class] = word.call if rng.rand < 0.6
+          opts[:title] = word.call if rng.rand < 0.5
+          opts[:aria_hidden] = [true, false, "true", word.call].sample(random: rng) if rng.rand < 0.3
+          opts[:width] = [16, 24, "16", word.call].sample(random: rng) if rng.rand < 0.3
+          opts[:height] = [16, 24, "16", word.call].sample(random: rng) if rng.rand < 0.3
+          native_opts = { width: 24, height: 24 }.merge(opts.except(:native, :class).compact_blank)
+          native_hits += 1 if view.__send__(:native_crayons_icon_tag, "#{name}.svg", "c", native_opts)
+          expect(view.crayons_icon_tag(name, **opts.dup)).to eq(legacy_crayons_icon_tag.call(name, **opts.dup)),
+                                                             "iteration #{iteration}: #{[name, opts].inspect}"
+        end
+      end
+      expect(native_hits).to be > 400
+    end
+  end
+
+  describe ".public_suffix_domain" do
+    let(:legacy_public_suffix_domain) do
+      lambda do |host|
+        PublicSuffix.parse(host, default_rule: nil).domain
+      rescue PublicSuffix::DomainInvalid
+        false
+      end
+    end
+    let(:cookie_middleware) { Middlewares::SetCookieDomain.new(->(env) { [200, env, []] }) }
+
+    it "matches PublicSuffix.parse(host, default_rule: nil).domain across normal, wildcard, and exception rules" do
+      [
+        "dev.to", "DEV.TO", "community.example.com", "a.b.example.co.uk", "  EXAMPLE.COM. \t\r\n",
+        "bar.foo.ck", "www.ck", "sub.www.ck", "city.kawasaki.jp", "www.city.kawasaki.jp",
+        "bar.foo.kawasaki.jp", "my-app.s3.amazonaws.com", "foo_bar.example.com", "example.com".b,
+        "sub.example.com".b, "example.com".encode("US-ASCII"), nil, "", "   ", ".", ".example.com",
+        "example.com..", "..com", "com", "co.uk", "ck", "foo.ck", "kawasaki.jp", "foo.kawasaki.jp",
+        "localhost", "127.0.0.1", "example.invalidtld", "example.com:3000", "http://example.com"
+      ].each do |host|
+        expected = legacy_public_suffix_domain.call(host)
+        actual = described_class.public_suffix_domain(host)
+        expect(actual).to eq(expected), host.inspect
+        expect(actual.encoding).to eq(host.encoding) if actual.is_a?(String)
+        expect(cookie_middleware.root_domain(host)).to eq(expected || host), host.inspect
+      end
+
+      host = +"dev.to"
+      expect(described_class.public_suffix_domain(host)).to equal(host)
+    end
+
+    it "declines non-ASCII, NUL, embedded newlines, and consecutive dots so callers fall back to PublicSuffix" do
+      [
+        "dév.to", "example.公司.cn", "example..com", "foo\nbar.com", "example.com\0",
+        "dev.to".encode("UTF-16LE"), ActiveSupport::SafeBuffer.new("dev.to"), :dev_to
+      ].each do |host|
+        expect(described_class.public_suffix_domain(host)).to be_nil, host.inspect
+      end
+      expect(cookie_middleware.root_domain("sub.example.公司.cn")).to eq("example.公司.cn")
+      expect(cookie_middleware.root_domain("example..com")).to eq("example.com")
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      labels = %w[dev to DEV example com co uk ck www city kawasaki jp amazonaws s3 sub my-site io localhost 127 0 1
+                  invalidtld]
+      tlds = %w[to com io dev co.uk ck www.ck kawasaki.jp city.kawasaki.jp s3.amazonaws.com invalidtld]
+      tokens = labels + [".", ".", "-", "_", ":", "3000", "://", "http", " ", "\t", "\r", "\v", "\f"]
+      accepted = 0
+      valid_count = 0
+
+      20_000.times do |iteration|
+        sample = if rng.rand < 0.5
+                   "#{Array.new(rng.rand(1..3)) { labels.sample(random: rng) }.join('.')}.#{tlds.sample(random: rng)}"
+                 else
+                   Array.new(rng.rand(1..6)) { tokens.sample(random: rng) }.join
+                 end
+        actual = described_class.public_suffix_domain(sample)
+        next if actual.nil?
+
+        accepted += 1
+        expected = legacy_public_suffix_domain.call(sample)
+        valid_count += 1 if expected
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(actual).to eq(expected), message
+        expect(cookie_middleware.root_domain(sample)).to eq(expected || sample), message
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+      expect(valid_count).to be_between(200, 800)
+    end
+  end
+
+  describe ".public_suffix_subdomain_host" do
+    let(:legacy_public_suffix_subdomain_host) do
+      lambda do |host|
+        parsed = PublicSuffix.parse(host, default_rule: nil)
+        !(host =~ /^([^.]+)\.#{parsed.sld}\.#{parsed.tld}$/).nil?
+      rescue PublicSuffix::DomainInvalid
+        :invalid
+      end
+    end
+
+    it "matches the PublicSuffix.parse + subdomain Regexp pipeline in Middlewares::SetSubforem" do
+      [
+        "community.example.com", "example.com", "a.b.example.com", "SUB.example.com",
+        "sub.EXAMPLE.com", "COMMUNITY.EXAMPLE.COM", "sub.example.com.", "sub.bbc.co.uk",
+        "bbc.co.uk", "a.b.bbc.co.uk", "sub.www.ck", "www.ck", "sub.foo.ck", "bar.sub.foo.ck",
+        "foo.ck", "ck", "com", "localhost", "127.0.0.1", "example.invalidtld", "example.com:3000",
+        "http://example.com", "", ".", ".example.com", nil, "community.example.com".b,
+        "community.example.com".encode("US-ASCII")
+      ].each do |host|
+        expect(described_class.public_suffix_subdomain_host(host))
+          .to eq(legacy_public_suffix_subdomain_host.call(host)), host.inspect
+      end
+    end
+
+    it "declines hosts outside [A-Za-z0-9.-] or non-ASCII so SetSubforem can fall back" do
+      [
+        "foo_bar.example.com", "  sub.example.com  ", "dév.to", "sub.example.公司.cn",
+        "sub..example.com", "sub.example.com\n", "sub.example.com".encode("UTF-16LE"),
+        ActiveSupport::SafeBuffer.new("sub.example.com"), :host
+      ].each do |host|
+        expect(described_class.public_suffix_subdomain_host(host)).to be_nil, host.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 accepted generated inputs" do
+      rng = Random.new(424_242)
+      labels = %w[dev to bbc example com a b sub my-site io DEV 1 - localhost invalid]
+      tlds = %w[to com io co.uk ck www.ck kawasaki.jp city.kawasaki.jp invalid]
+      accepted = 0
+      subdomains = 0
+
+      20_000.times do |iteration|
+        host = if rng.rand < 0.5
+                 "#{labels.sample(random: rng)}.#{labels.sample(random: rng)}.#{tlds.sample(random: rng)}"
+               else
+                 Array.new(rng.rand(1..5)) { labels.sample(random: rng) }.join(".")
+               end
+        actual = described_class.public_suffix_subdomain_host(host)
+        next if actual.nil?
+
+        accepted += 1
+        expected = legacy_public_suffix_subdomain_host.call(host)
+        subdomains += 1 if expected == true
+        expect(actual).to eq(expected), "iteration #{iteration}: #{host.inspect}"
+        break if accepted == 1_000
+      end
+      expect(accepted).to eq(1_000)
+      expect(subdomains).to be_between(200, 800)
+    end
+  end
+
+  describe ".full_sanitize (ActionView::Base.full_sanitizer.sanitize)" do
+    let(:legacy_sanitize) { ->(html) { ActionView::Base.full_sanitizer.sanitize(html) } }
+
+    let(:edge_cases) do
+      [
+        "",
+        "plain text without markup",
+        "日本語 🎉 café naïve 👨‍👩‍👧‍👦 e\u0301",
+        "<p>Hello <b>world</b>!</p>",
+        "<div class=\"a\" data-x=\"1 > 2\" data-y='3 < 4' disabled>text</div>",
+        "<a href=https://dev.to/ben/post?a=1&amp;b=2 target=_blank rel=noopener>link</a>",
+        "<!DOCTYPE html><!-- comment --><!----><p>doc</p>",
+        "Tom & Jerry &amp; &lt; &gt; &quot; &#39; &#x27; &apos; &nbsp; &#160; &#xA0;",
+        "&#x25B8; &middot; &copy; &reg; &trade; &mdash; &ndash; &hellip; &lsquo; &rsquo; &ldquo; &rdquo; &rarr;",
+        "&euro; &bull; &larr; &uarr; &darr; &harr; &minus; &lowast; &le; &ge; &ne; &equiv; &asymp; &infin;",
+        "&ensp; &emsp; &thinsp; &zwnj; &zwj; &lrm; &rlm; &fnof; &dagger; &Dagger; &permil; &prime; &Prime; &radic;",
+        "&#0; &#128; &#130; &#145; &#146; &#147; &#148; &#150; &#151; &#153; &#159;",
+        "&#xD800; &#xDFFF; &#x110000; &#999999999999999; &#00038; &#128512; &#x1F600; &#X1f680; &#; &#x;",
+        "a < b && c > d\u00A0e\r\nf\rg",
+        "https://dev.to/search?q=rust&sort=latest&page=2",
+        "<pre>\nline 1\nline 2</pre>",
+        "<pre>\r\nline 1\r\nline 2</pre>",
+        "<pre>\rline 1\rline 2</pre>",
+        "<pre>\n\ndouble newline keeps one</pre>",
+        "<pre><code>\nline 1</code></pre>",
+        "<svg viewBox=\"0 0 24 24\"><title>Enter &amp; exit</title><g><path d=\"M0 0\"/></g></svg>",
+        "<svg><defs><linearGradient id=\"g\"><stop offset=\"0%\"/></linearGradient></defs><circle r=\"5\"/></svg>",
+        "<svg><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg></svg>",
+        "<svg/>after",
+        "<table>\n<thead>\n<tr><th>H1</th><th>H2</th></tr>\n</thead>\n" \
+        "<tbody>\n<tr><td>C1</td><td><b>C2</b></td></tr>\n</tbody>\n" \
+        "<tfoot>\n<tr><td>F1</td><td>F2</td></tr>\n</tfoot>\n</table>",
+        "<table><caption>Table <b>Caption</b></caption><colgroup><col span=\"2\"/></colgroup>" \
+        "<tr><th>H</th><td><svg><path d=\"M0 0\"/></svg>Data</td></tr></table>",
+        "<style>.a > .b { content: \"<x>\"; }</style>",
+        "<script>const a = 1 < 2 && 3 > 1;</script>",
+        "<iframe src=\"https://youtube.com/embed/1\">fallback <b>text</b></iframe>",
+        "<textarea>\n<b>raw</b> &amp; text</textarea>",
+        "<textarea>\r\n<b>raw</b> &lt;text&gt;</textarea>",
+        "<title>Title &amp; Text</title>",
+      ]
+    end
+
+    it "matches ActionView::Base.full_sanitizer.sanitize across edge cases and editor guide HTML" do
+      edge_cases.each do |html|
+        expected = legacy_sanitize.call(html)
+        expect(described_class.full_sanitize(html)).to eq(expected), html.inspect
+      end
+
+      raw_guide = Rails.root.join("app/views/pages/_editor_guide_text.en.html.erb").read
+      guide_without_erb = raw_guide.gsub(/<%=.*?%>/, "").gsub(/<%.*?%>/, "")
+      expect(described_class.full_sanitize(guide_without_erb)).to eq(legacy_sanitize.call(guide_without_erb))
+    end
+
+    it "declines malformed table markup, implicit cell closures, scoping elements, and SVG breakouts" do
+      malformed_and_quirky_cases = [
+        # P2 regression: implicit cell closure on </tr> followed by foster-parented stray text
+        "<table><tr><td>A</tr> stray</td></table>",
+        "<table><tr><th>A</tr> stray</th></table>",
+        # Other end tags that implicitly close an open <td> or <th> in HTML5 "in cell" mode
+        "<table><tr><td>A</tbody> stray</td></table>",
+        "<table><thead><tr><td>A</thead> stray</td></tr></table>",
+        "<table><tfoot><tr><td>A</tfoot> stray</td></tr></table>",
+        "<table><tr><td>A</table> stray</td>",
+        "<table><tr><td>A</th> stray</td></tr></table>",
+        "<table><tr><th>A</td> stray</th></tr></table>",
+        # Start tags inside <td>/<th> that implicitly close the cell in HTML5 "in cell" mode
+        "<table><tr><td>A<tr> stray</td></tr></table>",
+        "<table><tr><td>A<td>B</td> stray</tr></table>",
+        "<table><tr><td>A<th>B</th> stray</tr></table>",
+        "<table><tr><td>A<tbody><tr><td>B</td></tr></tbody> stray</tr></table>",
+        "<table><tr><td>A<thead><tr><td>B</td></tr></thead> stray</tr></table>",
+        "<table><tr><td>A<tfoot><tr><td>B</td></tr></tfoot> stray</tr></table>",
+        "<table><tr><td>A<caption>B</caption> stray</tr></table>",
+        "<table><tr><td>A<colgroup><col></colgroup> stray</tr></table>",
+        "<table><tr><td>A<col> stray</td></tr></table>",
+        "<table><tr><td><table><tr><td>nested</td></tr></table></td></tr></table>",
+        # Mismatched section/caption/colgroup/row transitions and foster-parented text/elements
+        "<table><thead><tr><td>A</tr></tbody> stray</thead></table>",
+        "<table><tbody><tr><td>A</td></tr></thead>stray</table>",
+        "<table><caption>A<tr><td>B</td></tr>stray</caption></table>",
+        "<table><caption>A</table>stray",
+        "<table><colgroup>stray</colgroup><tr><td>A</td></tr></table>",
+        "<table><colgroup><span>A</span></colgroup><tr><td>B</td></tr></table>",
+        "<table><col><tr><td>A</td></tr></table>",
+        "<table><tr><td>1</td></tr>stray<td>2</td></table>",
+        "<table><b>stray</b><tr><td>1</td></tr></table>",
+        "<table><tr><span>stray</span><td>1</td></tr></table>",
+        "<table><tr>stray<td>1</td></tr></table>",
+        # Unclosed, orphan, or self-closing table elements
+        "<table><tr><td>unclosed",
+        "<table><tr><td>A</td>",
+        "<table><tr><td>A</td></tr>",
+        "</td><td>orphan</td>",
+        "</tr><tr><td>orphan</td></tr>",
+        "</table>",
+        "<table/><tr><td>A</td></tr>",
+        "<table><tr/><td>A</td></table>",
+        "<table><tr><td/>A</tr></table>",
+        "<table><tr><th/>A</tr></table>",
+        # HTML5 scoping elements inside <td> that prevent </td> from closing the cell
+        "<table><tr><td><object>A</td></tr>stray</table>",
+        "<table><tr><td><marquee>A</td></tr>stray</table>",
+        "<table><tr><td><applet>A</td></tr>stray</table>",
+        "<table><tr><td><template>A</td></tr>stray</table>",
+        # SVG foreign-content breakout tags and ancestor HTML end tags inside <svg>
+        "<table><tr><td><svg>A</td></tr>stray</svg></table>",
+        "<div><svg></div><p>after</p></svg>",
+        "<svg><p>breakout</p></svg>",
+        "<svg><div>breakout</div></svg>",
+        "<svg><b>breakout</b></svg>",
+        "<svg><table><tr><td>breakout</td></tr></table></svg>",
+        "<svg><foreignObject><p>html</p></foreignObject></svg>",
+        "<svg><desc>description</desc></svg>",
+        "<svg><title><b>tag in svg title</b></title></svg>",
+        "<svg/></svg>",
+        "</svg>",
+        "<svg><path d=\"M0 0\">",
+        # Other HTML5 tokenizer / tree-builder edge cases
+        "null\x00byte",
+        "\uFEFFbom",
+        "<!-- unclosed",
+        "<!-->abrupt",
+        "<!--->",
+        "<?xml version=\"1.0\"?><span>pi</span>",
+        "<div attr=\"unclosed>",
+        "<div attr=unclosed\"quote>text</div>",
+        "&CounterClockwiseContourIntegral;",
+        "&copy=1",
+        "&notanentity;",
+        "&#123",
+        "&#x1F600",
+        "<pre>&#10;newline entity</pre>",
+        "<textarea>&#10;newline entity</textarea>",
+        "<title><b>tag in title</b></title>",
+        "<script><!--</script><p>visible</p><script>--></script>",
+        "<script><script></script><p>after</p>",
+        "<style/>body { color: red; }",
+        "<script/>alert(1)",
+        "<iframe/>fallback",
+        "<xmp><b>raw</b></xmp>",
+        "<plaintext><b>raw</b>",
+        "<noembed><b>raw</b></noembed>",
+        "<noframes><b>raw</b></noframes>",
+        "<noscript><b>raw</b></noscript>",
+        "<select><option>opt</option><input></select>",
+      ]
+
+      # Specifically verify the P2 reviewer reproduction case foster-parents " stray" before "A"
+      p2_repro = "<table><tr><td>A</tr> stray</td></table>"
+      expect(described_class.full_sanitize(p2_repro)).to be_nil
+      expect(legacy_sanitize.call(p2_repro)).to eq(" strayA")
+
+      malformed_and_quirky_cases.each do |quirky|
+        expect(described_class.full_sanitize(quirky)).to be_nil, quirky.inspect
+        expected = legacy_sanitize.call(quirky)
+        article = build(:article, processed_html: quirky)
+        expect(article.body_text).to eq(expected[0..7000]), quirky.inspect
+      end
+    end
+
+    it "declines non-Strings and non-UTF-8 encodings" do
+      [nil, false, 123, :sym, ActiveSupport::SafeBuffer.new("<p>x</p>"), "<p>x</p>".b,
+       "<p>x</p>".encode("UTF-16LE"), "<p>\xFF</p>"].each do |input|
+        expect(described_class.full_sanitize(input)).to be_nil, input.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated HTML fragments" do
+      rng = Random.new(424_242)
+      pieces = [
+        "", "hello", "world", " ", "\n", "\r\n", "\r", "\t", "\u00A0", "é", "日本", "🚀",
+        "&", "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&nbsp;", "&middot;", "&copy;", "&mdash;", "&ndash;",
+        "&#39;", "&#x25B8;", "&#160;", "&#0;", "&#128;", "&#146;", "&#128512;", "&#xD800;", "&#;",
+        "&unknown;", "&copy=1", "&#123", "?a=1&b=2&utm_source=dev",
+        "<", ">", "a < b", "x > y", "<p>", "</p>", "<br>", "<br/>", "<div class=\"a > b\" data-x='c < d'>", "</div>",
+        "<a href=\"https://dev.to?a=1&amp;b=2\" target=_blank>", "</a>",
+        "<a href=https://dev.to/ben/post>",
+        "<!-- comment -->", "<!DOCTYPE html>",
+        "<pre>\ncode</pre>", "<pre>\r\ncode</pre>", "<pre><code>\ncode</code></pre>",
+        "<svg viewBox=\"0 0 24 24\"><title>Icon</title><path d=\"M0 0\"/></svg>",
+        "<table>\n<thead>\n<tr><th>H</th></tr>\n</thead>\n<tbody>\n<tr><td>D</td></tr>\n</tbody>\n</table>",
+        "<table><tr><td>1</td></tr>stray<td>2</td></table>",
+        "<table><tr><td>A</tr> stray</td></table>",
+        "<style>.a > .b { color: red; }</style>",
+        "<script>const x = 1 < 2 && 3 > 1;</script>",
+        "<iframe src=\"https://youtube.com/embed/1\">fallback</iframe>",
+        "<textarea>\nraw <b>html</b> &amp;</textarea>",
+        "<title>Title &amp; Text</title>",
+        "<xmp><b>x</b></xmp>", "null\x00byte", "\uFEFFbom", "<div unclosed"
+      ]
+      native_hits = 0
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..10)) { pieces.sample(random: rng) }.join
+        expected = legacy_sanitize.call(sample)
+        native = described_class.full_sanitize(sample)
+        native_hits += 1 unless native.nil?
+        expect(native || expected).to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+      end
+
+      expect(native_hits).to be > 400
+    end
+
+    it "passes adversarial differential equivalence across 1,000 generated table, SVG, and scoping fragments" do
+      rng = Random.new(987_654)
+      table_svg_tokens = [
+        "<table>", "</table>", "<table/>",
+        "<thead>", "</thead>", "<tbody>", "</tbody>", "<tfoot>", "</tfoot>",
+        "<caption>", "</caption>", "<colgroup>", "</colgroup>", "<col>", "<col/>",
+        "<tr>", "</tr>", "<tr/>", "<td>", "</td>", "<td/>", "<th>", "</th>", "<th/>",
+        "<svg>", "</svg>", "<svg/>", "<path d=\"M0 0\"/>", "<g>", "</g>", "<title>", "</title>",
+        "<object>", "</object>", "<marquee>", "</marquee>", "<applet>", "</applet>", "<template>", "</template>",
+        "<p>", "</p>", "<div>", "</div>", "<b>", "</b>", "<br>",
+        "A", "B", "stray", " ", "\n", "&amp;", "&lt;"
+      ]
+
+      1_000.times do |iteration|
+        sample = if rng.rand < 0.25
+                   # Mix valid table structures with random perturbations
+                   "<table><thead><tr><th>#{table_svg_tokens.sample(random: rng)}</th></tr></thead>" \
+                     "<tbody><tr><td>A#{table_svg_tokens.sample(random: rng)}</td>" \
+                     "<td>#{table_svg_tokens.sample(random: rng)}B</td></tr></tbody></table>"
+                 else
+                   "<table>#{Array.new(rng.rand(2..10)) { table_svg_tokens.sample(random: rng) }.join}</table>"
+                 end
+        expected = legacy_sanitize.call(sample)
+        native = described_class.full_sanitize(sample)
+        expect(native || expected).to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+      end
+    end
+  end
+
+  describe ".slugify_heading_anchor (AgentSessionRenderers::HeadingAnchors.slugify)" do
+    let(:legacy_slugify_heading_anchor) do
+      lambda do |heading_html|
+        text = CGI.unescapeHTML(heading_html.to_s.gsub(/<[^>]*>/, ""))
+        text.strip.downcase.gsub(AgentSessionRenderers::HeadingAnchors::SLUG_DISALLOWED, "").tr(" ", "-")
+      end
+    end
+
+    it "matches HeadingAnchors.slugify across edge cases" do
+      [
+        "",
+        "   \t\n\r\0  ",
+        "!!! ???",
+        "Getting Started",
+        "FAQ &amp; Troubleshooting",
+        "What&#39;s New in v2.0?",
+        "Astro vs WordPress: the practical comparison",
+        "Work through a small-business example_now",
+        "Call <code>run()</code> <em>now</em>",
+        "Überblick über Café",
+        "İstanbul ОΣ 日本語 カタカナ 한글 🎉",
+        "&<i></i>amp; &apos; &quot; &lt;b&gt; &gt; &#x41; &#X42; &#0067; &#1114111;",
+        "unclosed <tag and <a\nb>kept",
+        ". leading-and-trailing ! ",
+      ].each do |heading_html|
+        expected = legacy_slugify_heading_anchor.call(heading_html)
+        expect(described_class.slugify_heading_anchor(heading_html)).to eq(expected), heading_html.inspect
+        expect(AgentSessionRenderers::HeadingAnchors.slugify(heading_html)).to eq(expected), heading_html.inspect
+      end
+    end
+
+    it "declines non-UTF-8 strings, non-Strings, surrogate entities, and out-of-domain code points" do
+      [
+        nil,
+        :heading,
+        ActiveSupport::SafeBuffer.new("Getting Started"),
+        "Getting Started".b,
+        "Getting Started".encode("US-ASCII"),
+        "Getting Started".encode("UTF-16LE"),
+        "invalid \xFF byte",
+        "&#xD800;",
+        "&#55296;",
+        "circled Ⓐ",
+      ].each do |input|
+        expect(described_class.slugify_heading_anchor(input)).to be_nil, input.inspect
+      end
+
+      [nil, :heading, ActiveSupport::SafeBuffer.new("Getting <b>Started</b>"), "circled Ⓐ"].each do |input|
+        expect(AgentSessionRenderers::HeadingAnchors.slugify(input))
+          .to eq(legacy_slugify_heading_anchor.call(input)), input.inspect
+      end
+      expect { AgentSessionRenderers::HeadingAnchors.slugify("&#xD800;") }.to raise_error(ArgumentError)
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = [
+        "", "Getting", "Started", "v2.0?", "example_now", "small-business", " ", "  ", "\t", "\n", "\r", "\0",
+        "<code>", "</code>", "<em>", "</em>", "<a href=\"#x\">", "<span\nclass='y'>", "<unclosed", ">",
+        "&amp;", "&apos;", "&quot;", "&lt;", "&gt;", "&nbsp;", "&#39;", "&#x27;", "&#X1F680;", "&#0065;", "&#1114111;",
+        "Überblick", "Café", "İstanbul", "e\u0301", "ОΣ", "日本語", "カタカナ", "한글", "🎉", "—", "…", ":", "!", "?"
+      ]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..8)) { tokens.sample(random: rng) }.join
+        expected = legacy_slugify_heading_anchor.call(sample)
+        actual = described_class.slugify_heading_anchor(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(actual).to eq(expected), message
+        expect(AgentSessionRenderers::HeadingAnchors.slugify(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".beautified_url (ApplicationHelper#beautified_url)" do
+    let(:legacy_beautified_url) do
+      lambda do |url|
+        url.sub(%r{\A((https?|ftp):/)?/}, "").sub(/\?.*/, "").chomp("/")
+      rescue StandardError
+        url
+      end
+    end
+    let(:helper_host) { Object.new.extend(ApplicationHelper) }
+
+    it "matches ApplicationHelper#beautified_url across edge cases" do
+      [
+        "",
+        "/",
+        "//",
+        "//github.com/",
+        "/github.com//",
+        "https://github.com",
+        "http://github.com/",
+        "ftp://files.example.com/pub/",
+        "https://github.com?a=3",
+        "https://github.com/?a=3&b=4",
+        "https://github.com/rails",
+        "https://github.com/rails/rails/?tab=readme",
+        "https:/github.com/",
+        "ftp:/files.example.com/",
+        "HTTPS://github.com/",
+        "https://github.com?a=1\nb=2/",
+        "https://github.com/?a=1\n",
+        "https://github.com?a=1\r\nb=2/",
+        "https://github.com?a=1?b=2\n?c=3/",
+        "https://例え.テスト/パス/?q=🎉/",
+      ].each do |url|
+        expected = legacy_beautified_url.call(url)
+        expect(described_class.beautified_url(url)).to eq(expected), url.inspect
+        expect(helper_host.beautified_url(url)).to eq(expected), url.inspect
+      end
+    end
+
+    it "declines non-UTF-8 strings and non-Strings and preserves the helper's legacy result" do
+      [
+        nil,
+        false,
+        123,
+        :url,
+        ActiveSupport::SafeBuffer.new("https://github.com/"),
+        "https://github.com/".b,
+        "https://github.com/".encode("US-ASCII"),
+        "https://github.com/".encode("UTF-16LE"),
+        "https://github.com/\xFF",
+      ].each do |input|
+        expect(described_class.beautified_url(input)).to be_nil, input.inspect
+        expect(helper_host.beautified_url(input)).to eq(legacy_beautified_url.call(input)), input.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = [
+        "", "https://", "http://", "ftp://", "HTTPS://", "https:/", "ftp:/", "/", "//",
+        "github.com", "dev.to", "example.com/path", "/rails", "/pub/", "?", "?a=1", "&b=2",
+        "?q=rust&page=2", "\n", "\r\n", "\r", "#frag", "例え.テスト", "🎉", ":"
+      ]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..8)) { tokens.sample(random: rng) }.join
+        expected = legacy_beautified_url.call(sample)
+        actual = described_class.beautified_url(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(actual).to eq(expected), message
+        expect(helper_host.beautified_url(sample)).to eq(expected), message
+      end
+    end
+  end
+
+  describe ".parse_emojis (Html::Parser#parse_emojis)" do
+    let(:legacy_parse_emojis) do
+      lambda do |html|
+        out = html.dup
+        out.gsub!(/:([\w+-]+):/) do |match|
+          described_class.emoji_by_alias(Regexp.last_match(1)) || match
+        end
+        out
+      end
+    end
+
+    it "resolves standard, disability, skin-tone, and punctuation gemoji aliases" do
+      expected_aliases = {
+        "joy" => "😂",
+        "+1" => "👍",
+        "-1" => "👎",
+        "100" => "💯",
+        "1234" => "🔢",
+        "1st_place_medal" => "🥇",
+        "8ball" => "🎱",
+        "e-mail" => "📧",
+        "non-potable_water" => "🚱",
+        "guide_dog" => "🦮",
+        "service_dog" => "🐕‍🦺",
+        "person_with_probing_cane" => "🧑‍🦯",
+        "man_with_probing_cane" => "👨‍🦯",
+        "woman_with_probing_cane" => "👩‍🦯",
+        "person_in_motorized_wheelchair" => "🧑‍🦼",
+        "person_in_manual_wheelchair" => "🧑‍🦽",
+        "wheelchair" => "♿",
+        "rocket" => "🚀",
+        "heart" => "❤️",
+        "tada" => "🎉",
+        "zzz" => "💤"
+      }
+
+      expected_aliases.each do |alias_name, raw|
+        expect(described_class.emoji_by_alias(alias_name)).to eq(raw), alias_name
+        token = ":#{alias_name}:"
+        expect(described_class.parse_emojis(token)).to eq(raw), token
+        wrapped = "prefix #{token} suffix"
+        expect(described_class.parse_emojis(wrapped)).to eq("prefix #{raw} suffix"), wrapped
+      end
+
+      expect(described_class.emoji_by_alias("not_a_valid_emoji_alias")).to be_nil
+      expect(described_class.emoji_by_alias("")).to be_nil
+      expect(described_class.emoji_by_alias(nil)).to be_nil
+    end
+
+    it "matches legacy regexp behavior on adjacent, overlapping, and unknown colon patterns" do
+      cases = [
+        "",
+        "plain text without colons",
+        "single : colon and trailing:",
+        ":leading_only",
+        "::",
+        ":::",
+        ":joy:",
+        ":+1: :-1: :100: :e-mail: :non-potable_water: :1st_place_medal:",
+        ":not_an_emoji:",
+        ":not_an_emoji:joy:",
+        ":not_an_emoji::joy:",
+        ":joy:not_an_emoji:",
+        ":joy::not_an_emoji:",
+        ":joy:joy:",
+        ":joy::joy:",
+        ":::joy:::",
+        ":hello world:joy:",
+        ":JOY: :Joy: :joy:",
+        "日本語 :joy: café 👨‍👩‍👧‍👦",
+        "<p>Hello :joy: and <a href=\"https://dev.to:3000/:joy:\">:rocket:</a></p>",
+      ]
+
+      cases.each do |input|
+        expected = legacy_parse_emojis.call(input)
+        actual = described_class.parse_emojis(input)
+        expect(actual).to eq(expected), input.inspect
+        expect(Html::Parser.new(input.dup).parse_emojis.html).to eq(expected), input.inspect
+      end
+
+      unchanged = +"no emojis :not_a_valid_alias: here"
+      expect(described_class.parse_emojis(unchanged)).to equal(unchanged)
+    end
+
+    it "declines non-Strings, SafeBuffer, and non-UTF-8 encodings while Html::Parser falls back cleanly" do
+      [nil, false, 123, :joy, ActiveSupport::SafeBuffer.new(":joy:"), ":joy:".b,
+       ":joy:".encode("US-ASCII"), ":joy:".encode("UTF-16LE"), +":joy:\xFF"].each do |input|
+        expect(described_class.parse_emojis(input)).to be_nil, input.inspect
+      end
+
+      safe_buf = ActiveSupport::SafeBuffer.new("Hello :joy:!")
+      expect(Html::Parser.new(safe_buf).parse_emojis.html).to eq("Hello 😂!")
+      safe_buf_no_emoji = ActiveSupport::SafeBuffer.new("Hello world!")
+      expect(Html::Parser.new(safe_buf_no_emoji).parse_emojis.html).to eq("Hello world!")
+    end
+
+    it "passes differential equivalence across 1,000 generated strings" do
+      rng = Random.new(424_242)
+      known_aliases = %w[
+        joy +1 -1 100 1234 1st_place_medal 8ball e-mail non-potable_water
+        guide_dog service_dog wheelchair rocket heart fire tada star sparkles
+        warning white_check_mark x wave eyes pray clap musclecomputerzzz
+      ]
+      tokens = [
+        ":", "::", ":::", "joy", "+1", "-1", "100", "rocket", "heart", "not_an_emoji", "unknown_123",
+        "JOY", "hello world", " ", "\n", "<p>", "</p>", "<code>", "</code>", "日本語", "🎉",
+        "https://dev.to:3000/path", "a_b-c+d"
+      ]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..12)) do
+          if rng.rand < 0.35
+            ":#{known_aliases.sample(random: rng)}:"
+          else
+            tokens.sample(random: rng)
+          end
+        end.join
+
+        expected = legacy_parse_emojis.call(sample)
+        actual = described_class.parse_emojis(sample)
+        expect(actual).to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+      end
+    end
+  end
+
+  describe ".escape_colon_emojis_in_codeblock (Html::Parser#escape_colon_emojis_in_codeblock)" do
+    let(:legacy_escape) do
+      escape_fn = nil
+      escape_fn = lambda do |html|
+        html_doc = Nokogiri::HTML.fragment(html)
+        html_doc.children.each do |el|
+          next if el.name == "code"
+
+          if el.search("code").empty?
+            next if el.parent.blank?
+
+            parsed_html = el.to_html.dup
+            if parsed_html.present?
+              parsed_html.gsub!(/:([\w+-]+):/) do |match|
+                described_class.emoji_by_alias(Regexp.last_match(1)) || match
+              end
+            end
+            el.swap(parsed_html)
+          else
+            el.children = escape_fn.call(el.children.to_html)
+          end
+        end
+        html_doc.to_html
+      end
+      escape_fn
+    end
+
+    it "matches legacy Nokogiri traversal across canonical HTML fragments with and without codeblocks" do
+      canonical_cases = [
+        "",
+        "plain text :joy: and :+1:",
+        "<code>:joy:</code>",
+        "<code>:joy:</code><p>:joy:</p>",
+        "<p>Hello :joy: and <code>:heart:</code> world :+1:!</p>",
+        "<div class=\"highlight\"><pre class=\"highlight ruby\"><code>puts \":joy: :rocket:\"</code></pre></div>" \
+        "<p>Outside :rocket: and <code>:fire:</code>!</p>",
+        "<div><section><article><p>:joy: <code>:heart:</code> :+1:</p></article></section></div>",
+        "<table>\n<thead><tr><th>:joy:</th></tr></thead>\n" \
+        "<tbody><tr>\n<td><code>:joy:</code></td>\n<td>:+1:</td>\n</tr></tbody>\n</table>",
+        "<ul>\n<li>:joy:</li>\n<li>\n<code>:joy:</code> and :+1:</li>\n</ul>",
+        "<p>Line 1 :joy:<br>Line 2 <img src=\"https://dev.to/a.png\" alt=\"pic\"></p><hr>",
+        "<p>:joy: <svg viewbox=\"0 0 24 24\"><path d=\"M0 0\"></path></svg></p>",
+        "<p>Tom &amp; Jerry &lt;3 &gt; :joy: in <a href=\"https://dev.to/a?x=1&amp;y=2\">:rocket:</a></p>",
+        "<p>:not_an_emoji:joy: vs :not_an_emoji::joy: and <code>:not_an_emoji::joy:</code></p>",
+        "<pre><code>:joy:</code>\n</pre>",
+      ]
+
+      canonical_cases.each do |html|
+        expected = legacy_escape.call(html)
+        actual = described_class.escape_colon_emojis_in_codeblock(html)
+        expect(actual).to eq(expected), html.inspect
+        expect(Html::Parser.new(html.dup).escape_colon_emojis_in_codeblock.html).to eq(expected), html.inspect
+      end
+    end
+
+    it "declines non-canonical HTML fragments and edge cases while Html::Parser preserves legacy output" do
+      non_canonical_cases = [
+        "<br/>",
+        "<div/>",
+        "<P>:joy:</P>",
+        "<p CLASS=\"x\">:joy:</p>",
+        "<p class='x'>:joy:</p>",
+        "<p class=x>:joy:</p>",
+        "<td nowrap>:joy:</td>",
+        "<p class=\"a\" class=\"b\">:joy:</p>",
+        "<ul><li></li><li>:joy:</li></ul>",
+        "<div><p>:joy:</p><p>:+1:</p></div>",
+        "<h2>hello<code>:heart:</code></h2>",
+        "<p>&nbsp; &copy; &#39; &#128512; :joy:</p>",
+        "<p>a & b :joy:</p>",
+        "<p>a < b :joy:</p>",
+        "<p>a\x01b :joy:</p>",
+        "<p>a\fb :joy:</p>",
+        "<p title=\"a\x07b\">:joy:</p>",
+        "<p>a\uFFFEb :joy:</p>",
+        "<p>a\uFFFFb :joy:</p>",
+        "<p data-title=\":joy:\">Hello <code>:heart:</code> :+1:</p>",
+        "<p data-title=\":joy:\">Hello :+1:</p>",
+        "<code>outer <code>:joy:</code> inner</code>",
+        "<!-- :joy: --><p>:joy:</p>",
+        "<p>:joy:",
+        "<p><b>:joy:</p></b>",
+        "<custom-element>:joy:</custom-element>",
+        "<a href=\"https://dev.to/hello world\">:joy:</a>",
+      ]
+
+      non_canonical_cases.each do |html|
+        expect(described_class.escape_colon_emojis_in_codeblock(html)).to be_nil, html.inspect
+        expected = legacy_escape.call(html)
+        expect(Html::Parser.new(html.dup).escape_colon_emojis_in_codeblock.html).to eq(expected), html.inspect
+      end
+
+      [nil, false, 123, :sym, ActiveSupport::SafeBuffer.new("<p>:joy:</p>"), "<p>:joy:</p>".b,
+       "<p>:joy:</p>".encode("UTF-16LE"), +"<p>:joy:\xFF</p>"].each do |input|
+        expect(described_class.escape_colon_emojis_in_codeblock(input)).to be_nil, input.inspect
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated canonical HTML fragments" do
+      rng = Random.new(424_242)
+      text_pieces = [
+        "hello", " :joy: ", " :+1: ", " :not_an_emoji:joy: ", " :not_an_emoji::joy: ",
+        " &amp; ", " &lt; ", " &gt; ", " 日本語 ", " 🚀 ", " plain text "
+      ]
+      inline_fragments = [
+        -> { "<code>#{text_pieces.sample(random: rng)}</code>" },
+        -> { "<strong>#{text_pieces.sample(random: rng)}</strong>" },
+        -> { "<em>#{text_pieces.sample(random: rng)}<code>:joy:</code></em>" },
+        -> { "<a href=\"https://dev.to/post?a=1&amp;b=2\">#{text_pieces.sample(random: rng)}</a>" },
+        -> { "<span class=\"crayons\">#{text_pieces.sample(random: rng)}</span>" },
+        -> { "<br>" },
+        -> { "<img src=\"https://dev.to/img.png\" alt=\"alt\">" },
+      ]
+      block_fragments = [
+        lambda do
+          inner = Array.new(rng.rand(1..4)) do
+            rng.rand < 0.5 ? text_pieces.sample(random: rng) : inline_fragments.sample(random: rng).call
+          end.join
+          "<p>#{inner}</p>"
+        end,
+        lambda do
+          "<div class=\"highlight\"><pre class=\"highlight ruby\">" \
+            "<code>#{text_pieces.sample(random: rng)}</code></pre></div>"
+        end,
+        -> { "<h2>#{text_pieces.sample(random: rng)}<code>:heart:</code> text</h2>" },
+        -> { "<blockquote><p>#{text_pieces.sample(random: rng)}<code>:joy:</code></p></blockquote>" },
+      ]
+
+      native_hits = 0
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..5)) { block_fragments.sample(random: rng).call }.join("\n")
+        expected = legacy_escape.call(sample)
+        actual = described_class.escape_colon_emojis_in_codeblock(sample)
+        native_hits += 1 unless actual.nil?
+        expect(actual).to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+      end
+
+      expect(native_hits).to eq(1_000)
+    end
+
+    it "passes adversarial differential equivalence across 1,000 arbitrary HTML fragments" do
+      rng = Random.new(987_654)
+      tokens = [
+        "<p>", "</p>", "<div>", "</div>", "<code>", "</code>", "<pre>", "</pre>",
+        "<span>", "</span>", "<ul>", "</ul>", "<li>", "</li>", "<br>", "<br/>",
+        "<a href=\"https://dev.to?a=1&amp;b=2\">", "<a href=':joy:'>", "</a>",
+        ":joy:", ":+1:", ":not_an_emoji:joy:", ":not_an_emoji::joy:", "hello", " ", "\n",
+        "&amp;", "&lt;", "&gt;", "&nbsp;", "&#39;", "&", "<", ">", "<!-- :joy: -->"
+      ]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..10)) { tokens.sample(random: rng) }.join
+        expected = legacy_escape.call(sample)
+        native = described_class.escape_colon_emojis_in_codeblock(sample)
+        expect(native || expected).to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+        expect(Html::Parser.new(sample.dup).escape_colon_emojis_in_codeblock.html)
+          .to eq(expected), "iteration #{iteration}: #{sample.inspect}"
+      end
+    end
+  end
+
+  describe ".title_for_metadata (Article#title_for_metadata)" do
+    let(:legacy_title_for_metadata) do
+      lambda do |title|
+        title.gsub(/\s*\n\s*/, " ").gsub(/\s+/, " ").strip
+      end
+    end
+
+    it "matches Article#title_for_metadata across edge cases" do
+      [
+        "",
+        "   ",
+        "\t\n\r\v\f\0",
+        "This is a regular title",
+        "Line one\nLine two",
+        "First paragraph\n\nSecond paragraph",
+        "Line one\n\n\nLine two",
+        "  \nLine one\nLine two\n  ",
+        "Line one  \n  Line two  \n  \n  Paragraph two",
+        "Check this out\nhttps://example.com\n\nMore text",
+        "These are the best ways to write a quickie:\n\n- Make it short\n- Make it great\n- Make it magoo\n\n" \
+        "This is how you do it.\n\nOr is it how you do it?\n\nI don't know, is it really?\n\n" \
+        "Really?\nReally?\nI dunno.",
+        "\0\t\n\r\v\f  hello\t\r\nworld  \0\n",
+        "a\0 \0b",
+        "a\u00A0\u3000b\nc",
+        "日本語\n\n🎉\tタイトル",
+      ].each do |title|
+        expected = legacy_title_for_metadata.call(title)
+        expect(described_class.title_for_metadata(title)).to eq(expected), title.inspect
+        if defined?(Article) && Article.method_defined?(:title_for_metadata) && title.present?
+          article = Article.new(type_of: "status", title: title)
+          expect(article.title_for_metadata).to eq(expected), title.inspect
+        end
+      end
+    end
+
+    it "declines non-UTF-8 strings and non-Strings and preserves Article#title_for_metadata fallback" do
+      [
+        nil,
+        false,
+        123,
+        :title,
+        ActiveSupport::SafeBuffer.new("Line one\nLine two"),
+        "Line one\nLine two".b,
+        "Line one\nLine two".encode("US-ASCII"),
+        "Line one\nLine two".encode("UTF-16LE"),
+        +"Line one\nLine two\xFF",
+      ].each do |input|
+        expect(described_class.title_for_metadata(input)).to be_nil, input.inspect
+      end
+
+      if defined?(Article) && Article.method_defined?(:title_for_metadata)
+        article = Article.new(type_of: "status")
+        article.title = "Line one\nLine two".encode("US-ASCII")
+        expect(article.title_for_metadata).to eq("Line one Line two")
+      end
+    end
+
+    it "passes differential equivalence across 1,000 generated inputs" do
+      rng = Random.new(424_242)
+      tokens = [
+        "", " ", "  ", "\t", "\n", "\r", "\r\n", "\n\n", "\v", "\f", "\0",
+        "\u00A0", "\u2000", "\u3000", "Line one", "Paragraph", "- bullet",
+        "https://example.com/path?a=1&b=2", "日本語", "🎉", "café", "a\0b"
+      ]
+
+      1_000.times do |iteration|
+        sample = Array.new(rng.rand(1..10)) { tokens.sample(random: rng) }.join
+        expected = legacy_title_for_metadata.call(sample)
+        actual = described_class.title_for_metadata(sample)
+        message = "iteration #{iteration}: #{sample.inspect}"
+        expect(actual).to eq(expected), message
+        if defined?(Article) && Article.method_defined?(:title_for_metadata) && sample.present?
+          article = Article.new(type_of: "status", title: sample)
+          expect(article.title_for_metadata).to eq(expected), message
+        end
+      end
+    end
+  end
+
+  describe ".strip_rgi_emoji (EmojiOnlyValidator & Redcarpet::Render::HTMLRouge#slugify)" do
+    it "strips single, ZWJ, keycap, skin-tone, and flag RGI emojis while preserving non-RGI text",
+       :aggregate_failures do
+      expect(described_class.strip_rgi_emoji("🍀")).to eq("")
+      expect(described_class.strip_rgi_emoji("👍🏽")).to eq("")
+      expect(described_class.strip_rgi_emoji("👨‍👩‍👧‍👦")).to eq("")
+      expect(described_class.strip_rgi_emoji("🏴󠁧󠁢󠁥󠁮󠁧󠁿")).to eq("")
+      expect(described_class.strip_rgi_emoji("#️⃣1️⃣*️⃣")).to eq("")
+      expect(described_class.strip_rgi_emoji("#\uFE0F")).to eq("#\uFE0F")
+      expect(described_class.strip_rgi_emoji("#")).to eq("#")
+      expect(described_class.strip_rgi_emoji("Hello 🚀 World 🎉!")).to eq("Hello  World !")
+
+      unchanged = +"plain text without emojis"
+      expect(described_class.strip_rgi_emoji(unchanged)).to equal(unchanged)
+
+      renderer = Redcarpet::Render::HTMLRouge.new
+      expect(renderer.header("Hello 🚀 World!", 2)).to include('href="#hello-world"')
+    end
+  end
+
+  describe ".wcag_contrast_ratio (Color::Accessibility#low_contrast?)" do
+    let(:legacy_wcag_ratio) do
+      lambda do |rgb1, rgb2|
+        valid = ->(s) { s.is_a?(String) && s.match?(/\A(?:[a-f0-9]{3}|[a-f0-9]{6})\z/i) }
+        return unless valid.call(rgb1) && valid.call(rgb2)
+
+        to_lum = lambda do |rgb|
+          s = rgb.size == 3 ? "#{rgb}#{rgb}" : rgb
+          channels = [s[0, 2], s[2, 2], s[4, 2]].map do |hex|
+            v = hex.to_i(16) / 255.0
+            v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055)**2.4
+          end
+          (0.2126 * channels[0]) + (0.7152 * channels[1]) + (0.0722 * channels[2])
+        end
+
+        l1 = to_lum.call(rgb1)
+        l2 = to_lum.call(rgb2)
+        l1 > l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05)
+      end
+    end
+
+    it "matches WCAG 2.0 relative luminance and contrast ratio across 1,000 random color pairs" do
+      expect(described_class.wcag_contrast_ratio("ffffff", "000000")).to eq(21.0)
+      expect(described_class.wcag_contrast_ratio("000", "FFF")).to eq(21.0)
+      expect(described_class.wcag_contrast_ratio("invalid", "ffffff")).to be_nil
+
+      rng = Random.new(424_242)
+      hex_chars = "0123456789abcdefABCDEF".chars
+
+      1_000.times do |iteration|
+        c1 = Array.new([3, 6].sample(random: rng)) { hex_chars.sample(random: rng) }.join
+        c2 = Array.new([3, 6].sample(random: rng)) { hex_chars.sample(random: rng) }.join
+        expected = legacy_wcag_ratio.call(c1, c2)
+        actual = described_class.wcag_contrast_ratio(c1, c2)
+        expect(actual).to be_within(1e-12).of(expected), "iteration #{iteration}: #{c1} vs #{c2}"
+      end
+    end
+  end
+
+  describe "Custom Feed & Query-Pipeline Primitives (/stories/feed pattern)" do
+    describe ".activity_distinct_days_since and .activity_pageviews_since (FeedConfig.active_user?)" do
+      let(:legacy_distinct_days) do
+        lambda do |entries, cutoff|
+          entries.filter_map do |entry|
+            timestamp = entry.is_a?(Array) ? entry[1] : nil
+            next unless timestamp
+
+            dt = timestamp.to_datetime
+            dt.to_date if dt >= cutoff
+          rescue StandardError
+            nil
+          end.uniq.size
+        end
+      end
+
+      let(:legacy_pageviews_since) do
+        lambda do |entries, cutoff|
+          entries.count do |entry|
+            timestamp = entry.is_a?(Array) ? entry[1] : nil
+            next false unless timestamp
+
+            timestamp.to_datetime > cutoff
+          rescue StandardError
+            false
+          end
+        end
+      end
+
+      it "handles ISO-8601, SQL timestamps, timezone offsets, TimeWithZone, and malformed entries" do
+        cutoff = Time.utc(2026, 10, 20, 12, 0, 0)
+        entries = [
+          [101, "2026-10-27T14:23:45Z", 30],
+          [102, "2026-10-27T18:00:00.123456Z", 45],
+          [103, "2026-10-26T23:30:00-04:00", 20], # Local date 2026-10-26 even though UTC is 2026-10-27 03:30
+          [104, "2026-10-24 09:15:00 UTC", 15],
+          [105, "2026-10-21", 10],
+          [106, "2026-10-15T12:00:00Z", 10], # Older than cutoff
+          [107, "not-a-timestamp"],
+          [108, nil],
+          "malformed-entry",
+          [],
+        ]
+
+        expect(described_class.activity_distinct_days_since(entries, cutoff))
+          .to eq(legacy_distinct_days.call(entries, cutoff))
+        expect(described_class.activity_pageviews_since(entries, cutoff))
+          .to eq(legacy_pageviews_since.call(entries, cutoff))
+
+        # Defer non-ISO strings containing digits to Ruby fallback
+        non_iso = [[101, "Oct 27, 2026 12:00:00"]]
+        expect(described_class.activity_distinct_days_since(non_iso, cutoff)).to be_nil
+      end
+
+      it "passes differential equivalence across 1,000 generated activity histories" do
+        rng = Random.new(424_242)
+        base_time = Time.utc(2026, 10, 27, 15, 0, 0)
+        cutoff_7d = base_time - 7.days
+        cutoff_24h = base_time - 24.hours
+        offsets = ["Z", "+00:00", "-04:00", "+05:30", "-07:00", " UTC"]
+
+        1_000.times do |iteration|
+          count = rng.rand(0..40)
+          entries = Array.new(count) do
+            case rng.rand(10)
+            when 0
+              [rng.rand(1..500), "invalid-timestamp"]
+            when 1
+              [rng.rand(1..500), nil]
+            else
+              t = base_time - rng.rand(0..(14 * 86_400)).seconds
+              offset = offsets.sample(random: rng)
+              iso = if offset == " UTC"
+                      t.utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+                    elsif offset == "Z"
+                      t.utc.iso8601
+                    else
+                      t.localtime(offset).iso8601
+                    end
+              [rng.rand(1..500), iso, rng.rand(5..120)]
+            end
+          end
+
+          expected_days = legacy_distinct_days.call(entries, cutoff_7d)
+          actual_days = described_class.activity_distinct_days_since(entries, cutoff_7d)
+          expect(actual_days).to eq(expected_days), "iteration #{iteration} distinct days"
+
+          expected_views = legacy_pageviews_since.call(entries, cutoff_24h)
+          actual_views = described_class.activity_pageviews_since(entries, cutoff_24h)
+          expect(actual_views).to eq(expected_views), "iteration #{iteration} pageviews"
+        end
+      end
+    end
+
+    describe ".dynamic_shuffle_count (Articles::Feeds::Custom#calculate_dynamic_shuffle_count)" do
+      let(:legacy_shuffle_count) do
+        lambda do |raw_ts, now_time, weight|
+          most_recent_timestamp = raw_ts.to_datetime
+          hours_since_last_view = ((now_time - most_recent_timestamp) / 1.hour).ceil
+          base_shuffle_count = [21 - hours_since_last_view, 5].max
+          weighted_shuffle_count = (base_shuffle_count * weight).round
+          weighted_shuffle_count.clamp(5, 20)
+        rescue StandardError
+          5
+        end
+      end
+
+      it "passes differential equivalence across 1,000 generated timestamps and shuffle weights" do
+        rng = Random.new(424_242)
+        now_time = Time.utc(2026, 10, 27, 16, 30, 0)
+
+        1_000.times do |iteration|
+          seconds_ago = rng.rand(-3600..(48 * 3600))
+          ts_str = (now_time - seconds_ago.seconds).utc.iso8601(3)
+          weight = (rng.rand * 3.0).round(3)
+
+          expected = legacy_shuffle_count.call(ts_str, now_time, weight)
+          actual = described_class.dynamic_shuffle_count(ts_str, now_time, weight)
+          expect(actual).to eq(expected),
+                            "iteration #{iteration}: ts=#{ts_str} weight=#{weight}"
+        end
+      end
+    end
+
+    describe ".weighted_shuffle (Articles::Feeds::Custom#weighted_shuffle)" do
+      let(:legacy_weighted_shuffle) do
+        lambda do |items, weight, randoms|
+          return items if weight <= 0 || items.size <= 1
+
+          items.each_with_index.sort_by do |_item, index|
+            index + ((randoms[index] * (4 * weight)) - (2 * weight))
+          end.map(&:first)
+        end
+      end
+
+      it "matches legacy Ruby weighted_shuffle permutation across 1,000 generated lists" do
+        rng = Random.new(424_242)
+
+        1_000.times do |iteration|
+          len = rng.rand(0..50)
+          items = (1..len).map { |i| "article_#{i}" }
+          weight = (rng.rand * 5.0).round(4)
+          randoms = Array.new(len) { rng.rand }
+
+          expected = legacy_weighted_shuffle.call(items, weight, randoms)
+          actual = described_class.weighted_shuffle(items, weight, randoms: randoms)
+          expect(actual).to eq(expected), "iteration #{iteration}: len=#{len} weight=#{weight}"
+        end
+      end
+    end
+
+    describe ".format_video_duration (Article#video_duration_in_minutes)" do
+      let(:legacy_video_duration) do
+        lambda do |seconds|
+          duration = ActiveSupport::Duration.build(seconds.to_i).parts
+          duration = duration.reverse_merge(seconds: 0, minutes: 0, hours: 0)
+          minutes_and_seconds = format("%<minutes>02d:%<seconds>02d", duration)
+          return minutes_and_seconds if duration[:hours] < 1
+
+          "#{duration[:hours]}:#{minutes_and_seconds}"
+        end
+      end
+
+      it "matches ActiveSupport::Duration formatting across edge cases and 1,000 random durations" do
+        [0, 1, 9, 59, 60, 61, 323, 599, 600, 3599, 3600, 3661, 36_000, 86_399, 86_400, 90_061,
+         604_800, 2_629_746, 31_556_952, nil].each do |secs|
+          expected = legacy_video_duration.call(secs)
+          expect(described_class.format_video_duration(secs)).to eq(expected), secs.inspect
+          article = Article.new(video_duration_in_seconds: secs)
+          expect(article.video_duration_in_minutes).to eq(expected), secs.inspect
+        end
+
+        expect(described_class.format_video_duration(-5)).to be_nil
+        neg_article = Article.new(video_duration_in_seconds: -5)
+        expect(neg_article.video_duration_in_minutes).to eq(legacy_video_duration.call(-5))
+
+        rng = Random.new(424_242)
+        1_000.times do |iteration|
+          secs = rng.rand(0..200_000)
+          expected = legacy_video_duration.call(secs)
+          actual = described_class.format_video_duration(secs)
+          expect(actual).to eq(expected), "iteration #{iteration}: secs=#{secs}"
+        end
+      end
+    end
+
+    describe ".sql_int_list, .sql_string_array_literal, .sql_vector_literal, and .sql_squish" do
+      it "matches Rails/ActiveRecord SQL formatting across 1,000 generated inputs" do
+        expect(described_class.sql_int_list([], "-1")).to eq("-1")
+        expect(described_class.sql_int_list([nil, false, ""], "-1")).to eq("-1")
+        expect(described_class.sql_int_list([10, nil, 20, 30], "-1")).to eq("10,20,30")
+        expect(described_class.sql_string_array_literal(["ruby", "o'reilly"], "text"))
+          .to eq("ARRAY['ruby','o''reilly']::text[]")
+        expect(described_class.sql_vector_literal([0.1, 0.0, -1.5])).to eq("[0.1,0.0,-1.5]")
+        expect(described_class.sql_squish("  SELECT   *\n\tFROM   articles \r\n WHERE id = 1  "))
+          .to eq("SELECT * FROM articles WHERE id = 1")
+
+        rng = Random.new(424_242)
+        1_000.times do |iteration|
+          ids = Array.new(rng.rand(0..30)) { rng.rand < 0.2 ? nil : rng.rand(1..100_000) }
+          compact_ids = ids.compact_blank
+          expected_ids = compact_ids.empty? ? "-1" : compact_ids.join(",")
+          expect(described_class.sql_int_list(ids, "-1")).to eq(expected_ids), "iteration #{iteration}"
+
+          floats = Array.new(rng.rand(1..16)) { ((rng.rand * 20.0) - 10.0).round(4) }
+          expect(described_class.sql_vector_literal(floats)).to eq("[#{floats.join(',')}]")
+        end
+      end
+    end
+
+    describe ".feed_config_score_sql (FeedConfig#score_sql)" do
+      include ActiveSupport::Testing::TimeHelpers
+
+      it "matches FeedConfig#legacy_score_sql byte-for-byte across 1,000 randomized configs and user activity states" do
+        rng = Random.new(424_242)
+        tag_pool = %w[ruby rust javascript webdev ai beginners career devops postgres performance]
+        label_pool = %w[featured_candidate staff_pick evergreen deep_dive discussion]
+        lang_pool = %w[en es fr pt de ja]
+
+        travel_to(Time.utc(2026, 10, 27, 15, 0, 0)) do
+          rec_list = instance_double(RecommendedArticlesList, article_ids: [111, 222, 333])
+          rec_relation = instance_double(ActiveRecord::Relation, last: rec_list)
+          allow(rec_relation).to receive(:where).and_return(rec_relation)
+          allow(RecommendedArticlesList).to receive(:where).and_return(rec_relation)
+          native_diversity_hits = 0
+
+          1_000.times do |iteration|
+            config = FeedConfig.new(
+              feed_success_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              comment_score_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              score_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              organization_follow_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              user_follow_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              follow_status_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              tag_follow_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              subforem_follow_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              label_match_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              recency_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              comment_recency_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              lookback_window_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              precomputed_selections_weight: rng.rand < 0.4 ? (rng.rand * 10.0).round(3) : 0.0,
+              recent_article_suppression_rate: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              published_today_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              general_past_day_bonus_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              recently_active_past_day_bonus_weight: rng.rand < 0.6 ? (rng.rand * 10.0).round(3) : 0.0,
+              recent_subforem_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              semantic_similarity_weight: rng.rand < 0.4 ? (rng.rand * 10.0).round(3) : 0.0,
+              ai_disclosure_matching_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              autonomous_ai_penalty_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              featured_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              favorited_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              status_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              clickbait_score_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              compellingness_score_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              language_match_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              randomness_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              published_at_diversity_weight: rng.rand < 0.5 ? (rng.rand * 10.0).round(3) : 0.0,
+              feed_lookback_hours: rng.rand < 0.5 ? rng.rand(1..300) : 0,
+              recent_tag_count_min: 2,
+              recent_tag_count_max: 5,
+              all_time_tag_count_min: 2,
+              all_time_tag_count_max: 5,
+            )
+
+            recent_views = Array.new(rng.rand(0..8)) do
+              [rng.rand(100..999), (Time.current - rng.rand(1..72).hours).utc.iso8601, 30]
+            end
+            tags = tag_pool.sample(rng.rand(0..8), random: rng)
+            labels = label_pool.sample(rng.rand(0..3), random: rng)
+            embedding = rng.rand < 0.5 ? Array.new(16) { ((rng.rand * 2.0) - 1.0).round(4) } : nil
+
+            activity_double = if rng.rand < 0.85
+                                instance_double(
+                                  UserActivity,
+                                  recently_viewed_articles: recent_views,
+                                  alltime_users: Array.new(rng.rand(0..10)) { rng.rand(1..500) },
+                                  recent_users: Array.new(rng.rand(0..5)) { rng.rand < 0.2 ? nil : rng.rand(1..500) },
+                                  alltime_organizations: Array.new(rng.rand(0..6)) { rng.rand(1..200) },
+                                  recent_organizations: Array.new(rng.rand(0..4)) { rng.rand(1..200) },
+                                  alltime_subforems: Array.new(rng.rand(0..4)) { rng.rand(1..20) },
+                                  recent_subforems: Array.new(rng.rand(0..4)) { rng.rand(1..20) },
+                                  relevant_tags: tags,
+                                  recent_labels: labels,
+                                  interest_embedding: embedding,
+                                )
+                              end
+
+            ai_mode = %i[show_all minimize_ai hide_fully_autonomous].sample(random: rng)
+            setting_double = instance_double(
+              Users::Setting,
+              minimize_ai_feed_ai?: ai_mode == :minimize_ai,
+              hide_fully_autonomous_feed_ai?: ai_mode == :hide_fully_autonomous,
+            )
+
+            langs = lang_pool.sample(rng.rand(0..3), random: rng)
+            user_double = Struct.new(
+              :id,
+              :user_activity,
+              :cached_following_users_ids,
+              :cached_following_organizations_ids,
+              :cached_followed_tag_names,
+              :cached_languages,
+              :setting,
+            ).new(
+              42,
+              activity_double,
+              [10, 20],
+              [100, 200],
+              tags,
+              langs,
+              setting_double,
+            )
+
+            root_match = rng.rand < 0.6
+            RequestStore.store[:subforem_id] = 1
+            RequestStore.store[:root_subforem_id] = root_match ? 1 : 2
+            ENV["OPTIMIZED_FEED_TAGS_QUERY"] = rng.rand < 0.5 ? "true" : nil
+
+            seed = rng.rand(1..1_000_000)
+            srand(seed)
+            actual_sql = config.score_sql(user_double)
+            srand(seed)
+            expected_sql = config.__send__(:legacy_score_sql, user_double)
+
+            expect(actual_sql).to eq(expected_sql), "iteration #{iteration}"
+
+            next unless config.published_at_diversity_weight.positive?
+
+            srand(seed)
+            direct_native_sql = described_class.feed_config_score_sql(
+              *config.__send__(:native_score_sql_payload, user_double),
+            )
+            next unless direct_native_sql
+
+            expect(direct_native_sql).to eq(expected_sql), "iteration #{iteration} (direct native)"
+            expect(direct_native_sql).to include("POWER(LEAST(ABS(")
+            native_diversity_hits += 1
+          end
+
+          # The Rust kernel (not only the legacy fallback) must emit published_at_diversity_weight.
+          expect(native_diversity_hits).to be > 100
+
+          # Verify out-of-domain float transparently falls back to legacy_score_sql
+          extreme_config = FeedConfig.new(feed_success_weight: 1e-7)
+          minimal_user = Struct.new(
+            :id,
+            :user_activity,
+            :cached_following_users_ids,
+            :cached_following_organizations_ids,
+            :cached_followed_tag_names,
+          ).new(1, nil, [], [], [])
+          expect(extreme_config.score_sql(minimal_user))
+            .to eq(extreme_config.__send__(:legacy_score_sql, minimal_user))
+        end
+      ensure
+        ENV.delete("OPTIMIZED_FEED_TAGS_QUERY")
+        RequestStore.store.delete(:subforem_id)
+        RequestStore.store.delete(:root_subforem_id)
+      end
+    end
+  end
+
+  describe "Markdown & Codeblock Processing Pipeline Kernels" do
+    describe ".fixer_fix_all, .fixer_fix_for_preview, and .fixer_fix_for_comment (MarkdownProcessor::Fixer)" do
+      let(:fixer_base) { MarkdownProcessor::Fixer::Base }
+
+      let(:legacy_fix_all) do
+        lambda do |markdown|
+          next unless markdown
+
+          markdown = fixer_base.__send__(:legacy_add_quotes_to_section, markdown, section: "title")
+          markdown = fixer_base.__send__(:legacy_add_quotes_to_section, markdown, section: "description")
+          markdown = fixer_base.__send__(:legacy_lowercase_published, markdown)
+          markdown = fixer_base.__send__(:legacy_convert_new_lines, markdown)
+          markdown = fixer_base.__send__(:legacy_split_tags, markdown)
+          fixer_base.__send__(:legacy_underscores_in_usernames, markdown)
+        end
+      end
+
+      let(:legacy_fix_for_preview) do
+        lambda do |markdown|
+          next unless markdown
+
+          markdown = fixer_base.__send__(:legacy_add_quotes_to_section, markdown, section: "title")
+          markdown = fixer_base.__send__(:legacy_add_quotes_to_section, markdown, section: "description")
+          fixer_base.__send__(:legacy_underscores_in_usernames, markdown)
+        end
+      end
+
+      let(:legacy_fix_for_comment) do
+        lambda do |markdown|
+          next unless markdown
+
+          fixer_base.__send__(:legacy_underscores_in_usernames, markdown)
+        end
+      end
+
+      it "handles edge cases and falls back cleanly on non-UTF-8 or non-plain-String inputs", :aggregate_failures do
+        expect(MarkdownProcessor::Fixer::FixAll.call(nil)).to be_nil
+        expect(MarkdownProcessor::Fixer::FixForPreview.call(nil)).to be_nil
+        expect(MarkdownProcessor::Fixer::FixForComment.call(nil)).to be_nil
+
+        sample = "---\r\ntitle: Hello \"DEV\"\r\ndescription: Post\r\n" \
+                 "Published: true\r\ntags: #ruby #rust\r\n---\r\nHi @_dev_user_!\r\n"
+        expect(described_class.fixer_fix_all(sample)).to eq(legacy_fix_all.call(sample))
+        expect(MarkdownProcessor::Fixer::FixAll.call(sample)).to eq(legacy_fix_all.call(sample))
+        expect(described_class.fixer_fix_for_preview(sample)).to eq(legacy_fix_for_preview.call(sample))
+        expect(MarkdownProcessor::Fixer::FixForPreview.call(sample)).to eq(legacy_fix_for_preview.call(sample))
+        expect(described_class.fixer_fix_for_comment(sample)).to eq(legacy_fix_for_comment.call(sample))
+        expect(MarkdownProcessor::Fixer::FixForComment.call(sample)).to eq(legacy_fix_for_comment.call(sample))
+
+        # Out-of-domain non-UTF-8 string returns nil from ForemNative and falls back to legacy_call
+        ascii_input = "---\r\ntitle: Hello\r\n---\r\n@_user_".encode("US-ASCII")
+        expect(described_class.fixer_fix_all(ascii_input)).to be_nil
+        expect(MarkdownProcessor::Fixer::FixAll.call(ascii_input)).to eq(legacy_fix_all.call(ascii_input))
+      end
+
+      it "passes differential equivalence across 1,000 generated Markdown documents" do
+        rng = Random.new(424_242)
+        titles = [
+          "Hello World", 'A "quoted" title', "'Already single'", '"Already double"', "Title: with colon", "日本語 🎉", ""
+        ]
+        descriptions = ["Short summary", 'Has "quotes" inside', "", '"Wrapped"']
+        published_keys = ["published: true", "Published: false", "PUBLISHED: true", "Publiſhed: false"]
+        tag_lines = ["tags: #ruby #rust #webdev", "tags: ruby, rust", "tags: #a#b", "tags:"]
+        body_tokens = [
+          "Hello @_dev_user_ and @_a_b_c_!",
+          "`@_in_inline_code_`",
+          "```ruby\n@_in_fenced_code_\n```",
+          "Normal paragraph with 🚀 emojis\r\nand CRLF.",
+          "---\nPublished: true\n---",
+        ]
+
+        1_000.times do |iteration|
+          newline = rng.rand < 0.4 ? "\r\n" : "\n"
+          front_matter = [
+            "---",
+            "title: #{titles.sample(random: rng)}",
+            "description: #{descriptions.sample(random: rng)}",
+            published_keys.sample(random: rng),
+            tag_lines.sample(random: rng),
+            "---",
+          ].join(newline)
+          body = Array.new(rng.rand(1..4)) { body_tokens.sample(random: rng) }.join(newline)
+          doc = rng.rand < 0.85 ? "#{front_matter}#{newline}#{body}" : body
+
+          expect(described_class.fixer_fix_all(doc)).to eq(legacy_fix_all.call(doc)), "FixAll iteration #{iteration}"
+          expect(described_class.fixer_fix_for_preview(doc))
+            .to eq(legacy_fix_for_preview.call(doc)), "FixForPreview iteration #{iteration}"
+          expect(described_class.fixer_fix_for_comment(doc))
+            .to eq(legacy_fix_for_comment.call(doc)), "FixForComment iteration #{iteration}"
+        end
+      end
+    end
+
+    describe ".preprocess_markdown_for_finalize (MarkdownProcessor::Parser#preprocess_for_finalize)" do
+      let(:pure_ruby_preprocess_for_finalize) do
+        lambda do |parser, content|
+          content = parser.__send__(:legacy_convert_deeply_nested_links_to_html, content)
+          content = parser.__send__(:legacy_convert_escaped_pipes_outside_codeblocks, content)
+          content = parser.__send__(:legacy_convert_code_tags_to_triple_backticks, content)
+          parser.__send__(:legacy_escape_liquid_tags_in_codeblock, content)
+        end
+      end
+
+      it "detects XSS attempts, transforms markdown, and falls back on out-of-domain inputs" do
+        expect(described_class.preprocess_markdown_for_finalize("hello src='data:text/html,xxx'"))
+          .to eq(:xss_attempt)
+        expect do
+          MarkdownProcessor::Parser.new("").preprocess_for_finalize("hello src='data:text/html,xxx'")
+        end.to raise_error(ArgumentError)
+
+        ascii_md = "plain text".encode("US-ASCII")
+        expect(described_class.preprocess_markdown_for_finalize(ascii_md)).to be_nil
+        parser = MarkdownProcessor::Parser.new("plain text")
+        expect(parser.preprocess_for_finalize(ascii_md))
+          .to eq(pure_ruby_preprocess_for_finalize.call(parser, ascii_md))
+      end
+
+      it "passes differential equivalence across 1,000 generated Markdown documents" do
+        rng = Random.new(424_242)
+        parser = MarkdownProcessor::Parser.new("")
+        fragments = [
+          "Plain paragraph with [link](https://dev.to) and 日本語 🚀.\n",
+          "#{' ' * 16}- Deeply nested [first](https://dev.to/a) and [second](https://dev.to/b)\n",
+          "\t\t\t\t* Tab nested [item](https://example.com)\n",
+          "| col1 | col2 |\n|---|---|\n| a\\|b | `c\\|d` \\\\| |\n",
+          "<code>\nconst x = 1;\n</code>\n",
+          "```ruby\n{% raw %}\nputs 'hi' \\|\n{% endraw %}\n```\n",
+          "``inline {% what %} code`` and `single {% tag %}`\n",
+          "~~~js\nconst s = \"src='data\";\n~~~\n",
+          "src='data:text/html;base64,xxx'\n",
+          "data:text/html,alert(1)\n",
+        ]
+
+        1_000.times do |iteration|
+          doc = Array.new(rng.rand(1..5)) { fragments.sample(random: rng) }.join
+          native_res = described_class.preprocess_markdown_for_finalize(doc)
+
+          if parser.__send__(:legacy_xss_attempt?, doc)
+            expect(native_res).to eq(:xss_attempt), "XSS iteration #{iteration}"
+            expect { parser.preprocess_for_finalize(doc) }.to raise_error(ArgumentError)
+          else
+            expected = pure_ruby_preprocess_for_finalize.call(parser, doc)
+            expect(native_res).to eq(expected), "Ready iteration #{iteration}"
+            expect(parser.preprocess_for_finalize(doc)).to eq(expected), "Caller iteration #{iteration}"
+          end
+        end
+      end
+    end
+
+    describe ".contains_unlabeled_code_blocks, .extract_unlabeled_code_blocks, and .apply_code_block_languages" do
+      let(:fenced_regex) { Articles::DetectCodeBlockLanguages::FENCED_CODE_BLOCK_REGEX }
+
+      let(:legacy_contains) do
+        lambda do |markdown|
+          markdown.to_s.to_enum(:scan, fenced_regex).any? do
+            Regexp.last_match[:info].to_s.strip.blank?
+          end
+        end
+      end
+
+      let(:legacy_extract) do
+        lambda do |markdown|
+          markdown.to_s.to_enum(:scan, fenced_regex).filter_map do
+            match = Regexp.last_match
+            next if match[:info].to_s.strip.present?
+
+            match[:code]
+          end
+        end
+      end
+
+      let(:legacy_apply) do
+        lambda do |markdown, detected_languages|
+          unlabeled_index = -1
+          markdown.gsub(fenced_regex) do
+            match = Regexp.last_match
+            next match[0] if match[:info].to_s.strip.present?
+
+            unlabeled_index += 1
+            language = detected_languages.fetch(unlabeled_index, "plaintext")
+
+            "#{match[:leading]}#{match[:indent]}#{match[:fence]}#{language}\n#{match[:code]}\n" \
+              "#{match[:indent]}#{match[:fence]}#{match[:closing_whitespace]}"
+          end
+        end
+      end
+
+      it "handles edge cases, fence backtracking, NUL/Unicode whitespace info strings, and out-of-domain inputs" do
+        expect(described_class.contains_unlabeled_code_blocks(nil)).to be(false)
+        expect(Articles::DetectCodeBlockLanguages.contains_unlabeled_code_blocks?(nil)).to be(false)
+
+        # 4 opening backticks + 3 closing backticks backtracks to fence="```" and info="`", which is not blank
+        backtracked = "````\nputs :hi\n```"
+        expect(described_class.contains_unlabeled_code_blocks(backtracked))
+          .to eq(legacy_contains.call(backtracked))
+        expect(described_class.extract_unlabeled_code_blocks(backtracked))
+          .to eq(legacy_extract.call(backtracked))
+
+        # Out-of-domain non-UTF-8 string returns nil from ForemNative and falls back cleanly
+        ascii_md = "```\nputs :hi\n```".encode("US-ASCII")
+        expect(described_class.contains_unlabeled_code_blocks(ascii_md)).to be_nil
+        expect(described_class.extract_unlabeled_code_blocks(ascii_md)).to be_nil
+        expect(described_class.apply_code_block_languages(ascii_md, ["ruby"])).to be_nil
+        expect(Articles::DetectCodeBlockLanguages.contains_unlabeled_code_blocks?(ascii_md)).to be(true)
+      end
+
+      it "passes differential equivalence across 1,000 generated Markdown documents with fenced code blocks" do
+        rng = Random.new(424_242)
+        indents = ["", " ", "  ", "   ", "    "]
+        fences = ["```", "````", "~~~", "~~~~"]
+        infos = ["", " ", "\t", " \0 ", "\u3000", "ruby", "javascript", "python", "plaintext"]
+        codes = ["puts 'hello'", "const x = 1;\nconst y = 2;", "", "```", "日本語 🚀"]
+        trailing_ws = ["", " ", "\t", " \t "]
+        lang_pool = %w[ruby javascript rust python go bash sql html css]
+
+        1_000.times do |iteration|
+          segments = Array.new(rng.rand(1..5)) do
+            if rng.rand < 0.75
+              indent = indents.sample(random: rng)
+              open_fence = fences.sample(random: rng)
+              close_fence = rng.rand < 0.8 ? open_fence : fences.sample(random: rng)
+              info = infos.sample(random: rng)
+              code = codes.sample(random: rng)
+              ws = trailing_ws.sample(random: rng)
+              "#{indent}#{open_fence}#{info}\n#{code}\n#{indent}#{close_fence}#{ws}"
+            else
+              "Paragraph #{rng.rand(1..100)} with `inline` text."
+            end
+          end
+          doc = segments.join("\n")
+          langs = Array.new(rng.rand(0..4)) { lang_pool.sample(random: rng) }
+
+          expected_contains = legacy_contains.call(doc)
+          expected_extract = legacy_extract.call(doc)
+          expected_apply = legacy_apply.call(doc, langs)
+
+          expect(described_class.contains_unlabeled_code_blocks(doc))
+            .to eq(expected_contains), "contains iteration #{iteration}: #{doc.inspect}"
+          expect(Articles::DetectCodeBlockLanguages.contains_unlabeled_code_blocks?(doc))
+            .to eq(expected_contains), "caller contains iteration #{iteration}"
+          expect(described_class.extract_unlabeled_code_blocks(doc))
+            .to eq(expected_extract), "extract iteration #{iteration}: #{doc.inspect}"
+          expect(described_class.apply_code_block_languages(doc, langs))
+            .to eq(expected_apply), "apply iteration #{iteration}: #{doc.inspect}"
+        end
+      end
+    end
+  end
+
+  describe "Feed Scoring, User Activity & Analytics Heatmap Kernels" do
+    describe ".score_followed_tags, .score_experience_level, .score_ai_disclosure, " \
+             ".score_article_for_user, and .rank_articles_for_basic_feed" do
+      let(:tag_struct) { Struct.new(:name, :points) }
+      let(:setting_struct) { Struct.new(:experience_level, :feed_ai_preference) }
+      let(:user_decorator_struct) { Struct.new(:cached_followed_tags) }
+      let(:user_struct) do
+        Struct.new(:cached_following_users_ids, :cached_following_organizations_ids, :decorate, :setting)
+      end
+      let(:article_decorator_struct) { Struct.new(:cached_tag_list_array) }
+      let(:article_struct) do
+        Struct.new(
+          :id, :user_id, :organization_id, :cached_tag_list,
+          :experience_level_rating, :comments_count, :ai_disclosure_level
+        ) do
+          def organization_id? = !organization_id.nil? && organization_id != 0
+          def decorate = Struct.new(:cached_tag_list_array).new((cached_tag_list || "").split(", "))
+        end
+      end
+
+      it "handles edge cases, integer vs float division, nil users, and out-of-domain fallback", :aggregate_failures do
+        expect(described_class.score_followed_tags("ruby, rust, ", %w[ruby rust go], [2.5, 4.0, 1.0], 1.0, 0.0))
+          .to eq(6.5)
+        expect(described_class.score_followed_tags("", %w[ruby], [2.5], 1.0, -0.5)).to eq(-0.5)
+        expect(described_class.score_followed_tags(nil, %w[ruby], [2.5], 1.0, 0.0)).to eq(0.0)
+        expect(described_class.score_followed_tags("ruby", %w[ruby], [1.0, 2.0], 1.0, 0.0)).to be_nil
+        expect(described_class.score_experience_level(8, 5, 1.0)).to eq(-1.0)
+        expect(described_class.score_experience_level(8.0, 5, 1.0)).to eq(-1.5)
+        expect(described_class.score_experience_level(nil, 5, 1.0)).to be_nil
+        expect(described_class.score_experience_level("invalid", 5, 1.0)).to be_nil
+        expect(described_class.score_ai_disclosure("minimize_ai", "some_ai", -10, -25)).to eq(-10.0)
+        expect(described_class.score_ai_disclosure("minimize_ai", "fully_autonomous", -10, -25)).to eq(-25.0)
+        expect(described_class.score_ai_disclosure("hide_fully_autonomous", "some_ai", -10, -25)).to eq(-10.0)
+        expect(described_class.score_ai_disclosure("hide_fully_autonomous", "fully_autonomous", -10, -25)).to eq(0.0)
+        expect(described_class.score_ai_disclosure("show_all", "fully_autonomous", -10, -25)).to eq(0.0)
+        expect(described_class.score_ai_disclosure(nil, "some_ai", -10, -25)).to eq(0.0)
+        expect(described_class.score_ai_disclosure(:symbol_out_of_domain, "some_ai", -10, -25)).to be_nil
+
+        double_only_decorate = Struct.new(:decorate).new(article_decorator_struct.new(%w[ruby rust]))
+        user = user_struct.new(
+          [1], [10],
+          user_decorator_struct.new([tag_struct.new("ruby", 3.0), tag_struct.new("go", 2.0)]),
+          setting_struct.new(5, "minimize_ai")
+        )
+        calc = Articles::Feeds::ArticleScoreCalculatorForUser.new(user: user)
+        expect(calc.score_followed_tags(double_only_decorate)).to eq(3.0)
+      end
+
+      it "passes differential equivalence across 1,000 randomized users, articles, and feed batches" do
+        rng = Random.new(424_242)
+        tag_pool = %w[ruby rust javascript webdev ai beginners career devops postgres testing]
+        ai_prefs = ["show_all", "minimize_ai", "hide_fully_autonomous", nil]
+        ai_levels = ["none", "some_ai", "fully_autonomous", nil]
+
+        1_000.times do |iteration|
+          has_user = rng.rand < 0.9
+          int_mode = iteration.even?
+          followed_tags = Array.new(rng.rand(0..6)) do
+            pts = int_mode ? rng.rand(1..2).to_f : ((rng.rand * 10.0) - 2.0).round(2)
+            tag_struct.new(tag_pool.sample(random: rng), pts)
+          end
+          user_xp = rng.rand < 0.7 ? rng.rand(1..10) : ((rng.rand * 9.0) + 1.0).round(1)
+          setting = rng.rand < 0.9 ? setting_struct.new(user_xp, ai_prefs.sample(random: rng)) : nil
+          user = if has_user
+                   user_struct.new(
+                     Array.new(rng.rand(0..8)) { rng.rand(1..30) }, Array.new(rng.rand(0..5)) { rng.rand(1..15) },
+                     user_decorator_struct.new(followed_tags), setting
+                   )
+                 end
+          config = if int_mode
+                     {}
+                   else
+                     {
+                       comment_weight: (rng.rand * 1.5).round(2), followed_user_score: rng.rand(1..5),
+                       xp_level_weight: rng.rand < 0.5 ? 1 : (rng.rand * 2.0).round(2),
+                       not_followed_user_score: rng.rand < 0.3 ? -1 : 0, followed_org_score: rng.rand(1..4),
+                       followed_tag_weight: rng.rand < 0.5 ? 1 : (rng.rand * 2.0).round(2),
+                       not_followed_tag_score: rng.rand < 0.3 ? -0.5 : 0, not_followed_org_score: 0,
+                       some_ai_penalty: -rng.rand(5..15), fully_autonomous_penalty: -rng.rand(15..35)
+                     }
+                   end
+          calc = Articles::Feeds::ArticleScoreCalculatorForUser.new(user: user, config: config)
+          exp_feed = Articles::Feeds::LargeForemExperimental.new(user: user)
+          exp_feed.instance_variable_set(:@article_score_applicator, calc)
+          basic_feed = Articles::Feeds::Basic.new(user: user)
+          basic_feed.instance_variable_set(:@article_score_applicator, calc)
+          articles = Array.new(rng.rand(1..40)) do |idx|
+            tags_str = rng.rand < 0.15 ? nil : tag_pool.sample(rng.rand(0..4), random: rng).join(", ")
+            art_xp = rng.rand < 0.7 ? rng.rand(1..10) : ((rng.rand * 9.0) + 1.0).round(1)
+            article_struct.new(
+              idx + 1, rng.rand(1..35), rng.rand < 0.4 ? rng.rand(0..15) : nil,
+              tags_str, art_xp, rng.rand(0..50), ai_levels.sample(random: rng)
+            )
+          end
+          sample_article = articles.first
+          base_pts = rng.rand(0..10)
+          actual_single = exp_feed.score_single_article(sample_article, base_article_points: base_pts)
+          expected_single = exp_feed.__send__(
+            :legacy_score_single_article, sample_article, base_article_points: base_pts
+          )
+          expect(actual_single).to be_within(1e-12).of(expected_single), "single score iteration #{iteration}"
+          next unless has_user
+
+          expect(calc.rank_for_basic_feed(articles).map(&:id))
+            .to eq(basic_feed.__send__(:legacy_rank_articles, articles).map(&:id)), "basic rank iteration #{iteration}"
+        end
+      end
+    end
+
+    describe ".filter_tracked_article_ids, .aggregate_recent_activity_metadata, and .order_subforem_ids" do
+      let(:article_row_struct) do
+        Struct.new(:cached_tag_list, :cached_label_list, :organization_id, :user_id, :subforem_id) do
+          def decorate
+            tags = cached_tag_list.is_a?(Array) ? cached_tag_list : (cached_tag_list || "").split(", ")
+            Struct.new(:cached_tag_list_array).new(tags)
+          end
+        end
+      end
+
+      it "filters tracked pageviews, aggregates metadata, and orders subforems across 1,000 randomized histories" do
+        expect(described_class.filter_tracked_article_ids([[10, "2026-10-27T10:00:00Z", 45], [20, nil, 29]], 29))
+          .to eq([10])
+        expect(described_class.filter_tracked_article_ids(["invalid"], 29)).to be_nil
+        expect(described_class.order_subforem_ids([10, 20, 10], [20, 30], [40, 10, 20, 30, 50]))
+          .to eq([20, 30, 10, 40, 50])
+        expect(described_class.order_subforem_ids(["invalid"], [1], [1])).to be_nil
+        rng = Random.new(424_242)
+        tag_pool = %w[ruby rust javascript webdev ai beginners career devops postgres testing]
+        label_pool = %w[l1 l2 l3 l4 l5 l6 l7 l8]
+
+        1_000.times do |iteration|
+          store = Array.new(rng.rand(0..25)) { [rng.rand(1..500), "2026-10-27T12:00:00Z", rng.rand(0..90)] }
+          expect(described_class.filter_tracked_article_ids(store, 29))
+            .to eq(store.filter_map { |id, _ts, secs| id if secs > 29 }), "filter iteration #{iteration}"
+          rows = Array.new(rng.rand(0..15)) do
+            tags = if rng.rand < 0.2
+                     tag_pool.sample(rng.rand(0..3), random: rng)
+                   else
+                     rng.rand < 0.15 ? nil : tag_pool.sample(rng.rand(0..4), random: rng).join(", ")
+                   end
+            article_row_struct.new(
+              tags, rng.rand < 0.2 ? nil : label_pool.sample(rng.rand(0..4), random: rng),
+              rng.rand < 0.4 ? nil : rng.rand(1..20), rng.rand < 0.2 ? nil : rng.rand(1..50),
+              rng.rand < 0.3 ? nil : rng.rand(1..10)
+            )
+          end
+          actual_agg = described_class.aggregate_recent_activity_metadata(
+            rows.map(&:cached_tag_list), rows.map(&:cached_label_list),
+            rows.map(&:organization_id), rows.map(&:user_id), rows.map(&:subforem_id), 5
+          )
+          expected_agg = [
+            rows.map { |a| a.decorate.cached_tag_list_array }.flatten.uniq.compact,
+            rows.map(&:cached_label_list).flatten.uniq.compact.first(5),
+            rows.map(&:organization_id).uniq.compact, rows.map(&:user_id).uniq.compact, rows.filter_map(&:subforem_id)
+          ]
+          expect(actual_agg).to eq(expected_agg), "aggregate iteration #{iteration}"
+
+          recent_sub = Array.new(rng.rand(0..15)) { rng.rand(1..12) }
+          followed_sub = Array.new(rng.rand(0..8)) { rng.rand(1..12) }
+          discoverable_sub = (1..12).to_a.sample(rng.rand(0..12), random: rng)
+          scores = Hash.new(0)
+          recent_sub.each { |id| scores[id] += 1 }
+          followed_sub.each { |id| scores[id] += 10 }
+          activity_ids = scores.keys.sort { |a, b| scores[b] <=> scores[a] }
+          expect(described_class.order_subforem_ids(recent_sub, followed_sub, discoverable_sub))
+            .to eq(activity_ids + (discoverable_sub - activity_ids)), "order_subforem_ids iteration #{iteration}"
+        end
+      end
+    end
+
+    describe ".build_activity_heatmap_payload (UserActivityHeatmapService#build_payload)" do
+      let(:user_stub) { Struct.new(:id).new(42) }
+
+      it "matches UserActivityHeatmapService#legacy_build_payload across Date/String keys and 1,000 random windows" do
+        service = UserActivityHeatmapService.new(user_stub, end_date: Date.new(2026, 3, 15), days: 30)
+        articles = { Date.new(2026, 3, 10) => 2, Date.new(2026, 3, 15) => 1 }
+        comments = { "2026-03-10" => 3, "2026-03-12" => 4 }
+        reactions = { Date.new(2026, 3, 15) => 5 }
+
+        allow(service).to receive_messages(
+          articles_by_day: articles, comments_by_day: comments, reactions_by_day: reactions,
+        )
+        expect(service.__send__(:build_payload))
+          .to eq(service.__send__(:legacy_build_payload, articles, comments, reactions))
+        expect(
+          described_class.build_activity_heatmap_payload("2026-03-01", "2026-03-05", { "March 1, 2026" => 1 }, {}, {}),
+        ).to be_nil
+
+        rng = Random.new(424_242)
+        1_000.times do |iteration|
+          end_date = Date.new(2024, 1, 1) + rng.rand(0..900)
+          days = rng.rand(1..366)
+          start_date = end_date - (days - 1)
+          svc = UserActivityHeatmapService.new(user_stub, end_date: end_date, days: days)
+
+          art_map = Array.new(rng.rand(0..20)).to_h { [start_date + rng.rand(-1..days), rng.rand(1..10)] }
+          com_map = Array.new(rng.rand(0..20)).to_h { [start_date + rng.rand(-1..days), rng.rand(1..20)] }
+          react_map = Array.new(rng.rand(0..20)).to_h { [start_date + rng.rand(-1..days), rng.rand(1..30)] }
+
+          actual = described_class.build_activity_heatmap_payload(
+            start_date.iso8601, end_date.iso8601, art_map, com_map, react_map
+          )
+          expected = svc.__send__(:legacy_build_payload, art_map, com_map, react_map)
+          expect(actual).to eq(expected), "heatmap iteration #{iteration}"
+        end
+      end
+    end
+
+    describe ".link_heading_anchor_fragments (AgentSessionRenderers::HeadingAnchors#link_fragments)" do
+      it "matches HeadingAnchors#legacy_link_fragments across entities, percent-encoding, and 1,000 random HTML docs" do
+        anchors = AgentSessionRenderers::HeadingAnchors.new("agent-session-7-3")
+        anchors.register("Getting Started")
+        anchors.register("FAQ &amp; Troubleshooting")
+        anchors.register("Überblick")
+        anchors.register("Quote &quot;Test&quot;")
+
+        edge_cases = [
+          "",
+          "Plain text without links",
+          '<a href="#">Empty fragment</a> <a href="#unclosed>no quote',
+          '<a href="#getting-started">Go</a> <a href="#faq--troubleshooting">FAQ</a>',
+          '<a href="#%C3%BCberblick">Percent</a> <a href="#Getting-Started">Case</a>',
+          '<a href="#quote-&quot;test&quot;">Entity</a> <a href="#missing">Missing</a>',
+          '<a href="https://example.com/#getting-started">External</a>',
+        ]
+        edge_cases.each do |html|
+          expect(anchors.link_fragments(html)).to eq(anchors.__send__(:legacy_link_fragments, html)), html.inspect
+        end
+
+        # Out-of-domain inputs return nil in ForemNative and fall back transparently in HeadingAnchors
+        expect(described_class.link_heading_anchor_fragments('<a href="#&#xD800;">x</a>', { "a" => "b" })).to be_nil
+        expect(described_class.link_heading_anchor_fragments('<a href="#%FF%FE">x</a>', { "a" => "b" })).to be_nil
+        expect(described_class.link_heading_anchor_fragments('<a href="#Ⓐ">x</a>', { "a" => "b" })).to be_nil
+        expect(anchors.link_fragments('<a href="#Ⓐ">x</a>'))
+          .to eq(anchors.__send__(:legacy_link_fragments, '<a href="#Ⓐ">x</a>'))
+
+        rng = Random.new(424_242)
+        headings_pool = [
+          "Getting Started", "FAQ &amp; Troubleshooting", "What&#39;s New in v2.0?",
+          "Überblick über Café", "Call <code>run()</code>", "Section_One", "日本語の見出し"
+        ]
+        href_candidates = [
+          "getting-started", "Getting-Started", "faq--troubleshooting", "whats-new-in-v20",
+          "%C3%BCberblick-%C3%BCber-caf%C3%A9", "überblick-über-café", "call-run", "call-run-1",
+          "section_one", "missing-slug", "faq-&amp;-troubleshooting", ""
+        ]
+
+        1_000.times do |iteration|
+          inst = AgentSessionRenderers::HeadingAnchors.new("agent-session-#{rng.rand(1..50)}-#{rng.rand(1..20)}")
+          rng.rand(0..6).times { inst.register(headings_pool.sample(random: rng)) }
+
+          parts = Array.new(rng.rand(1..8)) do
+            frag = href_candidates.sample(random: rng)
+            rng.rand < 0.7 ? %(<a href="##{frag}">Link</a>) : %(<p>Text href="not-frag"</p>)
+          end
+          html = parts.join(" ")
+
+          ids_map = inst.instance_variable_get(:@ids_by_slug)
+          native_out = described_class.link_heading_anchor_fragments(html, ids_map)
+          legacy_out = inst.__send__(:legacy_link_fragments, html)
+          expect(native_out).to eq(legacy_out), "link_fragments iteration #{iteration}: #{html.inspect}"
+          expect(inst.link_fragments(html)).to eq(legacy_out)
+        end
+      end
+    end
+
+    describe ".scrub_sensitive_text & .scrub_agent_session_messages (AgentSessionParsers::SensitiveDataScrubber)" do
+      let(:pattern_samples) do
+        [
+          "AKIAIOSFODNN7EXAMPLE",
+          "A3T9IOSFODNN7EXAMPLE",
+          "aws_secret='aB3/eF6+iJ9=mN2/qR5+uV8=yZ1/cD4+gH7=kL0/' ",
+          "amzn.mws.01234567-89ab-cdef-0123-456789abcdef",
+          "da2-a1b2c3d4e5f60718293a4b5c6d",
+          "AIzaA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r",
+          "ya29.a0AfH6SMBx1234567890_abcdef-GHIJKL",
+          '"type" : "service_account"',
+          "ghp_#{'A1b2C3d4E5f6' * 3}",
+          "github_pat_#{'a' * 22}_#{'b' * 29}_#{'c' * 29}",
+          "github_pat_#{'a' * 22}_#{'*' * 35}",
+          "glpat-#{'aB1-_' * 4}",
+          "ATBB#{'a1B2c3D4' * 4}",
+          "circle-token = #{'a1b2c3d4' * 5}",
+          "travis-token: #{'a1b2c3d4e5f6' * 2}",
+          "HEROKU_API_KEY='01234567-89ab-cdef-0123-456789abcdef'",
+          "heroku_token: 01234567-89ab-cdef-0123-456789abcdef",
+          "vercel_#{'a1b2c3d4' * 3}",
+          "netlify_#{'a1b2c3d4' * 5}",
+          "sk_live_#{'a1b2c3d4e5' * 2}",
+          "pk_live_#{'a1b2c3d4e5' * 2}",
+          "rk_live_#{'a1b2c3d4e5' * 2}",
+          "access_token$production$#{'a1b2' * 4}$#{'c3d4' * 8}",
+          "sq0atp-#{'a1b2c3d4e5f' * 2}",
+          "sq0csp-#{'a1b2c3d4e5' * 4}abc",
+          %w[xoxb 1234567890 abcdef ghijklmno].join("-"),
+          "https://hooks.slack.com/services/T12345678/B12345678/a1B2c3D4e5F6",
+          "M#{'a1B2c3D4' * 3}.ab_12-.#{'x9Y8z7_' * 4}",
+          "SK#{'0123456789abcdef' * 2}",
+          "SG.#{'a1b2c3d4e5f' * 2}.#{'a1b2c3d4e5' * 4}abc",
+          "Mailgun key-#{'a1b2c3d4' * 4}",
+          "sk-#{'a1b2c3d4e5' * 2}T3BlbkFJ#{'f6g7h8i9j0' * 2}",
+          "sk-proj-#{'a1b2c3d4e5' * 4}",
+          "sk-ant-#{'a1b2c3d4e5' * 4}",
+          "hf_#{'a1b2c3d4e5' * 3}abcd",
+          %w[amqp:// testuser:testpass @example.com:5672/vhost].join,
+          "jdbc:postgresql://db.example.com:5432/mydb",
+          "https://my-app-123.firebaseio.com",
+          "AAAA1234567:#{'a1b2c3d4e5' * 14}",
+          ["-----BEGIN", "RSA PRIVATE", "KEY-----"].join(" "),
+          ["-----BEGIN", "DSA PRIVATE", "KEY-----"].join(" "),
+          ["-----BEGIN", "EC PRIVATE", "KEY-----"].join(" "),
+          ["-----BEGIN", "OPENSSH PRIVATE", "KEY-----"].join(" "),
+          ["-----BEGIN", "PGP PRIVATE KEY", "BLOCK-----"].join(" "),
+          ["-----BEGIN", "PRIVATE", "KEY-----"].join(" "),
+          "Bearer #{'a1b2c3d4e5.f6g7h8i9_' * 2}",
+          "Basic YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+          %w[eyJhbGciOiJIUzI1NiJ9 eyJ1c2VyX2lkIjoxfQ abc123def456_ghi789].join("."),
+          "api_key = '#{'0123456789abcdef' * 2}'",
+          "password: \"#{'aB3+cD4/' * 5}==\"",
+          "/Users/johnsmith/.ssh/config and /home/alice/app and C:\\Users\\bob\\key",
+          "Contact alice.smith+dev@example.com or support@example.org",
+          "Server at 192.168.1.1 or 10.0.0.255 (not 999.1.2.3)",
+          "ssh deploy_user@example.com",
+        ]
+      end
+
+      it "matches SensitiveDataScrubber across all 51 patterns, fallbacks, and 1,000 randomized transcripts",
+         :aggregate_failures do
+        scrubber_cls = AgentSessionParsers::SensitiveDataScrubber
+        modes = [false, true]
+
+        pattern_samples.each do |sample|
+          modes.each do |tool_out|
+            inst = scrubber_cls.new({})
+            expected_text = inst.__send__(:legacy_scrub_text, sample.dup, tool_output: tool_out)
+            expected_counts = inst.instance_variable_get(:@redaction_counts).to_a
+
+            actual_text, actual_counts = described_class.scrub_sensitive_text_with_counts(sample, tool_output: tool_out)
+            expect(actual_text).to eq(expected_text), "sample=#{sample.inspect} tool_output=#{tool_out}"
+            expect(actual_counts).to eq(expected_counts), "counts sample=#{sample.inspect} tool_output=#{tool_out}"
+            expect(described_class.scrub_sensitive_text(sample, tool_output: tool_out)).to eq(expected_text)
+          end
+        end
+
+        # Out-of-domain non-ASCII word boundaries defer to legacy_scrub_text transparently
+        expect(described_class.scrub_sensitive_text("🎉alice@example.com")).to be_nil
+        expect(described_class.scrub_sensitive_text("192.168.1.1🎉")).to be_nil
+        fallback_data = {
+          "messages" => [
+            { "role" => "assistant", "content" => [
+              { "type" => "text", "text" => "🎉alice@example.com and AKIAIOSFODNN7EXAMPLE" },
+              { "type" => "tool_call", "input" => 12_345, "output" => "192.168.1.1🎉" },
+            ] },
+          ]
+        }
+        actual_fb = scrubber_cls.scrub(fallback_data)
+        fb_inst = scrubber_cls.new(fallback_data)
+        expected_fb = fb_inst.__send__(:legacy_scrub, fb_inst.instance_variable_get(:@data)["messages"])
+        expect(actual_fb.scrubbed_data).to eq(expected_fb.scrubbed_data)
+        expect(actual_fb.redactions).to eq(expected_fb.redactions)
+
+        pure_ruby_scrub = lambda do |payload|
+          inst = scrubber_cls.new(payload)
+          data = inst.instance_variable_get(:@data)
+          (data["messages"] || []).each do |msg|
+            (msg["content"] || []).each do |block|
+              is_tool = block["type"] == "tool_call"
+              block["text"] = inst.__send__(:legacy_scrub_text, block["text"], tool_output: false) if block["text"]
+              if block["input"]
+                block["input"] = inst.__send__(:legacy_scrub_text, block["input"].to_s, tool_output: is_tool)
+              end
+              if block["output"]
+                block["output"] = inst.__send__(:legacy_scrub_text, block["output"].to_s, tool_output: true)
+              end
+            end
+          end
+          counts = inst.instance_variable_get(:@redaction_counts)
+          redactions = counts.sort_by { |_, count| -count }.map do |name, count|
+            scrubber_cls::Redaction.new(pattern_name: name, match_count: count)
+          end
+          scrubber_cls::Result.new(scrubbed_data: data, redactions: redactions)
+        end
+
+        rng = Random.new(424_242)
+        filler = ["Normal log line", "Checking config", "Running bundle exec rspec", "Status 200 OK", "No secrets"]
+        1_000.times do |iteration|
+          messages = Array.new(rng.rand(1..5)) do |m_idx|
+            blocks = Array.new(rng.rand(1..4)) do
+              is_tool = rng.rand < 0.4
+              chunks = Array.new(rng.rand(1..3)) do
+                rng.rand < 0.45 ? pattern_samples.sample(random: rng) : filler.sample(random: rng)
+              end
+              text_str = chunks.join(" | ")
+              if is_tool
+                out_str = pattern_samples.sample(random: rng)
+                { "type" => "tool_call", "name" => "Bash", "input" => text_str, "output" => out_str }
+              else
+                { "type" => "text", "text" => text_str }
+              end
+            end
+            { "index" => m_idx, "role" => m_idx.even? ? "user" : "assistant", "content" => blocks }
+          end
+
+          payload = { "messages" => messages, "metadata" => {} }
+          actual_res = scrubber_cls.scrub(payload)
+          expected_res = pure_ruby_scrub.call(payload)
+
+          expect(actual_res.scrubbed_data).to eq(expected_res.scrubbed_data), "scrubbed_data iteration #{iteration}"
+          expect(actual_res.redactions).to eq(expected_res.redactions), "redactions iteration #{iteration}"
+        end
+      end
+    end
+
+    describe "Html::Parser & Mentions::CreateAll Kernels" do
+      it "matches legacy Html::Parser and Mentions::CreateAll across edge cases and 1,000 randomized documents",
+         :aggregate_failures do
+        # Out-of-domain inputs return nil from ForemNative and fall back cleanly to legacy_*
+        out_of_domain_samples = [
+          "<TABLE><tr><td>cell</td></tr></TABLE>",
+          '<div class="high&#108;ight"><pre><code>x</code></pre></div>',
+          "<div class='highlight'><pre><code>x</code></pre></div>",
+          '<p><img src="https://dev.to/a&quot;b.png"></p>',
+        ]
+
+        out_of_domain_samples.each do |sample|
+          expect(described_class.add_control_class_to_codeblock(sample)).to be_nil
+          expect(described_class.add_control_panel_to_codeblock(sample)).to be_nil
+          expect(described_class.wrap_all_tables(sample)).to be_nil
+          expect(described_class.remove_empty_paragraphs(sample)).to be_nil
+          expect(described_class.wrap_all_images_in_links(sample)).to be_nil
+        end
+
+        expect(described_class.remove_empty_paragraphs("<div><p> </p></div>")).to be_nil
+
+        table_sample = "<TABLE><tr><td>cell</td></tr></TABLE>"
+        entity_highlight = '<div class="high&#108;ight"><pre><code>x</code></pre></div>'
+        single_quote_highlight = "<div class='highlight'><pre><code>x</code></pre></div>"
+        nested_empty_p = "<div><p> </p></div>"
+        quoted_img = '<p><img src="https://dev.to/a&quot;b.png"></p>'
+
+        expect(Html::Parser.new(table_sample).wrap_all_tables.html)
+          .to eq(Html::Parser.new(table_sample).__send__(:legacy_wrap_all_tables))
+        expect(Html::Parser.new(entity_highlight).add_control_class_to_codeblock.html)
+          .to eq(Html::Parser.new(entity_highlight).__send__(:legacy_add_control_class_to_codeblock))
+        expect(Html::Parser.new(single_quote_highlight).add_control_panel_to_codeblock.html)
+          .to eq(Html::Parser.new(single_quote_highlight).__send__(:legacy_add_control_panel_to_codeblock))
+        expect(Html::Parser.new(nested_empty_p).remove_empty_paragraphs.html)
+          .to eq(Html::Parser.new(nested_empty_p).__send__(:legacy_remove_empty_paragraphs))
+        expect(Html::Parser.new(quoted_img).wrap_all_images_in_links.html)
+          .to eq(Html::Parser.new(quoted_img).__send__(:legacy_wrap_all_images_in_links))
+
+        expect(described_class.add_control_class_to_codeblock(nil)).to be_nil
+        expect(described_class.add_control_panel_to_codeblock(123)).to be_nil
+        expect(described_class.wrap_all_tables("<TABLE></TABLE>")).to be_nil
+        expect(described_class.remove_empty_paragraphs("<div><p></p></div>")).to be_nil
+        expect(described_class.wrap_all_images_in_links(nil)).to be_nil
+        expect(described_class.unescape_raw_tag_in_codeblocks(nil)).to be_nil
+        expect(described_class.extract_mention_usernames(nil)).to be_nil
+        expect(described_class.wrap_mentions_with_links("<p>@alice</p>", nil, "https://dev.to")).to be_nil
+        expect(described_class.extract_mentioned_usernames(nil)).to eq([])
+        expect(described_class.extract_mentioned_usernames(123)).to be_nil
+
+        blocks_pool = [
+          "<p>Hello @alice and @bob_2, check emails test@example.com!</p>",
+          "<p>   </p>",
+          "<p></p>",
+          "<p><span>keep</span></p>",
+          '<p><img src="https://dev.to/img1.png" alt="one" width="100"></p>',
+          '<p><a href="https://example.com"><img src="https://dev.to/linked.png" alt="linked"></a></p>',
+          '<p><img src="https://dev.to/first.png"> and <img src="https://dev.to/second.png" loading="lazy"></p>',
+          "<table>\n<thead><tr><th>A</th></tr></thead>\n<tbody><tr><td>@charlie</td></tr></tbody>\n</table>",
+          '<div class="highlight"><pre class="highlight ruby"><code>puts "@not_a_mention"</code></pre></div>',
+          '<div class="highlight"><pre class="highlight liquid"><code>' \
+          '<span class="p">{</span><span class="o">----%</span>' \
+          '<span class="w"> </span><span class="nt">raw</span><span class="w"> </span>' \
+          '<span class="o">%----</span><span class="p">}</span>' \
+          '</code></pre></div>',
+          '<div class="highlight"><pre class="highlight plaintext"><code>{----% endraw %----}</code></pre></div>',
+          "<blockquote><p>Quoted @dave and <code>@inline_code</code> in text</p></blockquote>",
+          "<ul>\n<li>Item @eve</li>\n<li>Item <a href=\"/frank\">@frank</a>\n</li>\n</ul>",
+        ]
+
+        user_pool = %w[alice bob_2 charlie dave eve frank grace]
+        notifiable_stub = Struct.new(:processed_html).new("")
+        mentions_service = Mentions::CreateAll.new(notifiable_stub)
+        base_url = "#{ApplicationConfig['APP_PROTOCOL']}#{Settings::General.app_domain}"
+
+        rng = Random.new(424_242)
+        1_000.times do |iteration|
+          fragment = Array.new(rng.rand(1..6)) { blocks_pool.sample(random: rng) }.join("\n")
+          existing_users = user_pool.sample(rng.rand(0..5), random: rng)
+          allow(User).to receive(:find_by) { |args| existing_users.include?(args[:username]) ? :user : nil }
+
+          # Individual primitives parity
+          expect(described_class.add_control_class_to_codeblock(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_add_control_class_to_codeblock)),
+                "add_control_class_to_codeblock iter #{iteration}"
+
+          expect(described_class.add_control_panel_to_codeblock(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_add_control_panel_to_codeblock)),
+                "add_control_panel_to_codeblock iter #{iteration}"
+
+          expect(described_class.wrap_all_tables(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_wrap_all_tables)),
+                "wrap_all_tables iter #{iteration}"
+
+          expect(described_class.remove_empty_paragraphs(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_remove_empty_paragraphs)),
+                "remove_empty_paragraphs iter #{iteration}"
+
+          expect(described_class.wrap_all_images_in_links(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_wrap_all_images_in_links)),
+                "wrap_all_images_in_links iter #{iteration}"
+
+          expect(described_class.unescape_raw_tag_in_codeblocks(fragment))
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_unescape_raw_tag_in_codeblocks)),
+                "unescape_raw_tag_in_codeblocks iter #{iteration}"
+
+          wrapped_mentions = described_class.wrap_mentions_with_links(fragment, existing_users, base_url)
+          expect(wrapped_mentions)
+            .to eq(Html::Parser.new(fragment.dup).__send__(:legacy_wrap_mentions_with_links)),
+                "wrap_mentions_with_links iter #{iteration}"
+
+          notifiable_stub.processed_html = wrapped_mentions
+          expect(described_class.extract_mentioned_usernames(wrapped_mentions))
+            .to eq(mentions_service.__send__(:legacy_extract_usernames_from_mentions_in_text)),
+                "extract_mentioned_usernames iter #{iteration}"
+
+          # End-to-end Html::Parser pipeline chain parity
+          native_chain = Html::Parser.new(fragment.dup)
+            .wrap_all_images_in_links
+            .add_control_class_to_codeblock
+            .add_control_panel_to_codeblock
+            .wrap_all_tables
+            .remove_empty_paragraphs
+            .unescape_raw_tag_in_codeblocks
+            .wrap_mentions_with_links
+            .html
+
+          legacy_parser = Html::Parser.new(fragment.dup)
+          legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_wrap_all_images_in_links))
+          legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_add_control_class_to_codeblock))
+          legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_add_control_panel_to_codeblock))
+          legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_wrap_all_tables))
+          legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_remove_empty_paragraphs))
+          if legacy_parser.html.present?
+            legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_unescape_raw_tag_in_codeblocks))
+          end
+          if legacy_parser.html.present?
+            legacy_parser.__send__(:html=, legacy_parser.__send__(:legacy_wrap_mentions_with_links))
+          end
+
+          expect(native_chain).to eq(legacy_parser.html), "pipeline chain iter #{iteration}"
+        end
+      end
+    end
+  end
+
+  describe ".calendar_grid_days_html (CalendarHelper#calendar_grid_days_html)" do
+    let(:calendar_view) do
+      controller = CalendarController.new
+      controller.request = ActionDispatch::TestRequest.create
+      controller.view_context
+    end
+
+    let(:grid_for) do
+      ->(display_month) { [display_month.beginning_of_week(:sunday), display_month.end_of_month.end_of_week(:sunday)] }
+    end
+
+    let(:native_for) do
+      lambda do |grid_start, grid_end, options|
+        selected_range = options[:selected_range]
+        described_class.calendar_grid_days_html(
+          grid_start.jd, grid_end.jd, options[:display_month].month, options[:event_days].map(&:jd),
+          !selected_range.nil?, selected_range&.begin&.jd || 0, selected_range&.end&.jd || 0,
+          options[:today].jd, calendar_view.calendar_path, options[:type_of]
+        )
+      end
+    end
+
+    let(:assert_grid_parity) do
+      lambda do |grid_start, grid_end, options, message = nil|
+        legacy = calendar_view.__send__(:legacy_calendar_grid_days_html, grid_start, grid_end, **options)
+        actual = calendar_view.calendar_grid_days_html(grid_start, grid_end, **options)
+        expect(actual).to eq(legacy), message
+        expect(actual).to be_html_safe
+        actual
+      end
+    end
+
+    let(:options_for) do
+      lambda do |display_month, event_days: [], selected_range: nil, today: display_month, type_of: nil|
+        { display_month: display_month, event_days: event_days.to_set, selected_range: selected_range,
+          today: today, type_of: type_of }
+      end
+    end
+
+    it "matches link_to and calendar_path for a selected, filtered month with events" do
+      display_month = Date.new(2026, 3, 1)
+      grid_start, grid_end = grid_for.call(display_month)
+      options = options_for.call(
+        display_month,
+        event_days: [Date.new(2026, 3, 11), Date.new(2026, 4, 2), Date.new(2026, 5, 1)],
+        selected_range: Date.new(2026, 3, 10)..Date.new(2026, 3, 12),
+        today: Date.new(2026, 3, 11),
+        type_of: "live_stream",
+      )
+
+      expect(native_for.call(grid_start, grid_end, options)).to be_present
+      html = assert_grid_parity.call(grid_start, grid_end, options)
+      expect(html.lines.size).to eq(35)
+      expect(html).to include(
+        '<a class="calendar__day text-center p-1 calendar__day--has-event calendar__day--selected ' \
+        'calendar__day--today" data-calendar-day="2026-03-11" ' \
+        'href="/calendar?end=2026-03-11&amp;start=2026-03-11&amp;type_of=live_stream">11</a>',
+      )
+    end
+
+    it "matches across year boundaries, leap days, and unselected ranges" do
+      [Date.new(2026, 12, 1), Date.new(2027, 1, 1), Date.new(2028, 2, 1), Date.new(1583, 1, 1),
+       Date.new(9999, 11, 1)].each do |display_month|
+        grid_start, grid_end = grid_for.call(display_month)
+        options = options_for.call(display_month, event_days: [grid_start, grid_end], today: grid_end)
+        expect(native_for.call(grid_start, grid_end, options)).to be_present
+        assert_grid_parity.call(grid_start, grid_end, options, display_month.iso8601)
+      end
+    end
+
+    it "returns nil outside the fast path so the helper falls back to the legacy render" do
+      display_month = Date.new(2026, 10, 1)
+      grid_start, grid_end = grid_for.call(display_month)
+      ["a b", "x&y", "<b>", "café", "a.b", ["takeover"]].each do |type_of|
+        options = options_for.call(display_month, type_of: type_of)
+        expect(native_for.call(grid_start, grid_end, options)).to be_nil, type_of.inspect
+        assert_grid_parity.call(grid_start, grid_end, options, type_of.inspect)
+      end
+
+      [Date.new(1582, 10, 1), Date.new(9999, 12, 1)].each do |edge_month|
+        options = options_for.call(edge_month)
+        expect(native_for.call(*grid_for.call(edge_month), options)).to be_nil
+        assert_grid_parity.call(*grid_for.call(edge_month), options)
+      end
+
+      options = options_for.call(display_month)
+      expect(native_for.call(grid_start, grid_start + 62, options)).to be_nil
+      assert_grid_parity.call(grid_start, grid_start + 62, options)
+
+      [
+        [2**64, 2**64, 10, [], false, 0, 0, 0, "/calendar", nil],
+        [2_461_315, 2_461_315, 10, [2**64], false, 0, 0, 0, "/calendar", nil],
+        [2_461_315, 2_461_315, 10, ["x"], false, 0, 0, 0, "/calendar", nil],
+        [2_461_315, 2_461_315, 10, [], false, 0, 0, 0, "/calendar?x=1", nil],
+        [2_461_315.0, 2_461_315, 10, [], false, 0, 0, 0, "/calendar", nil],
+        [2_461_315, 2_461_315, 10, [], false, 0, 0, 0, "/calendar", :takeover],
+      ].each do |args|
+        expect(described_class.calendar_grid_days_html(*args)).to be_nil, args.inspect
+      end
+    end
+
+    it "matches the legacy render across 1,000 randomized grids" do
+      rng = Random.new(424_242)
+      type_ofs = [nil, "takeover", "live_stream", "Q-1_z", "a b", "x&y", "<b>", ["takeover"], "café"]
+      native_hits = 0
+
+      1_000.times do |iteration|
+        display_month = Date.new(rng.rand(1990..2100), rng.rand(1..12), 1)
+        grid_start, grid_end = grid_for.call(display_month)
+        # Occasionally widen or narrow the grid past what the widget renders.
+        grid_end += rng.rand(-40..40) if rng.rand < 0.1
+        range_start = grid_start + rng.rand(-10..45)
+        options = options_for.call(
+          display_month,
+          event_days: Array.new(rng.rand(0..12)) { grid_start + rng.rand(-5..48) },
+          selected_range: (range_start..(range_start + rng.rand(-3..20)) if rng.rand < 0.6),
+          today: [grid_start + rng.rand(0..41), Date.new(2026, 10, 28)].sample(random: rng),
+          type_of: type_ofs.sample(random: rng),
+        )
+
+        native_hits += 1 if native_for.call(grid_start, grid_end, options)
+        assert_grid_parity.call(grid_start, grid_end, options, "iter #{iteration}")
+      end
+
+      expect(native_hits).to be > 400
+    end
+  end
+
+  describe ".encode_json and .json_quote (ApplicationHelper#structured_data_json)" do
+    let(:helper) { ApplicationController.helpers }
+    let(:line_separator) { 0x2028.chr(Encoding::UTF_8) }
+    let(:paragraph_separator) { 0x2029.chr(Encoding::UTF_8) }
+    let(:tricky_strings) do
+      [
+        "", "plain", "<p>Tom & Jerry</p>", %("quoted" \\ back\\slash /path), "a\r\nb\tc\fd\be",
+        (0..0x1f).map(&:chr).join, 0x7f.chr, "#{line_separator}js#{paragraph_separator}",
+        "#{0x2027.chr(Encoding::UTF_8)}#{0x202a.chr(Encoding::UTF_8)}", "café — “quotes” 😀 漢字",
+        "&amp;&lt;script&gt;", "</script><script>alert(1)</script>"
+      ]
+    end
+
+    let(:assert_json_parity) do
+      lambda do |value, message = nil|
+        expected = value.to_json
+        native = described_class.encode_json(value)
+        expect(native).to eq(expected), message if native
+        expect(helper.structured_data_json(value)).to eq(expected), message
+        native
+      end
+    end
+
+    it "matches ActiveSupport's to_json for article JSON-LD documents" do
+      comment = lambda do |id|
+        { "@type": "Comment", "@id": "#comment-#{id}", text: "<p>Reply #{id} &amp; more</p>\n",
+          author: { "@type": "Person", name: "User #{id}", url: "https://dev.to/user#{id}" },
+          datePublished: "2026-10-29T10:00:00Z", url: "https://dev.to/user/comment/#{id}",
+          interactionStatistic: [{ "@type": "InteractionCounter", userInteractionCount: id }] }
+      end
+      json_ld = {
+        "@context": "http://schema.org", "@type": "Article", headline: "Rust <3 Ruby & Rails",
+        image: ["https://dev.to/a.png", "https://dev.to/b.png"],
+        mainEntity: { "@type": "DiscussionForumPosting", text: tricky_strings.join("<br>\n") * 20,
+                      comment: [comment.call(1).merge(comment: [comment.call(2)]), comment.call(3)] }
+      }
+
+      expect(assert_json_parity.call(json_ld)).to be_present
+      expect(helper.structured_data_json(json_ld)).not_to include("<", ">", "&", line_separator)
+    end
+
+    it "matches to_json for scalars, empty containers, and duplicate stringified keys" do
+      [nil, true, false, 0, -1, 2**62, -(2**63), (2**63) - 1, :sym, :"<sym>", [], {}, [[]], { a: {} },
+       { a: 1 }.merge("a" => 2), { "" => "" }, [nil, false, [true, { x: [:y] }]], *tricky_strings,
+       tricky_strings.to_h { |s| [s, s] }, tricky_strings.to_h { |s| [s.to_sym, s.to_sym] }].each do |value|
+        expect(assert_json_parity.call(value)).not_to be_nil, value.inspect
+      end
+
+      tricky_strings.each do |string|
+        expect(described_class.json_quote(string)).to eq(string.to_json)
+        expect(described_class.json_quote(string, escape_html_entities: false))
+          .to eq(ActiveSupport::JSON.encode(string, escape_html_entities: false))
+      end
+    end
+
+    it "matches to_json when HTML entity escaping is turned off" do
+      value = { "html" => tricky_strings }.merge(html: tricky_strings.join)
+      original = ActiveSupport::JSON::Encoding.escape_html_entities_in_json
+      ActiveSupport::JSON::Encoding.escape_html_entities_in_json = false
+      expect(helper.structured_data_json(value)).to eq(value.to_json)
+      expect(described_class.encode_json(value, escape_html_entities: false)).to eq(value.to_json)
+      expect(value.to_json).to include("<p>Tom & Jerry</p>")
+    ensure
+      ActiveSupport::JSON::Encoding.escape_html_entities_in_json = original
+    end
+
+    it "returns nil outside the fast path so the helper falls back to to_json" do
+      deep_array = 100.times.reduce([]) { |acc, _elem| [acc] } # 101 levels
+      [1.5, Float::NAN, 2**64, -(2**63) - 1, Time.zone.at(0), Date.new(2026, 1, 1), Object.new,
+       "safe <b>".html_safe, ActiveSupport::HashWithIndifferentAccess.new(a: 1), Class.new(Array).new([1]),
+       (+"caf\xC3").force_encoding("UTF-8"), (+"caf\xE9").force_encoding("ISO-8859-1"), "abc".b,
+       { 1 => "integer key" }, { nil => "nil key" }, { "x" => [1, 2.5] }, deep_array].each do |value|
+        expect(described_class.encode_json(value)).to be_nil, value.inspect
+        begin
+          expected = value.to_json
+        rescue JSON::GeneratorError => e
+          expect { helper.structured_data_json(value) }.to raise_error(e.class)
+          next
+        end
+        expect(helper.structured_data_json(value)).to eq(expected), value.inspect
+      end
+
+      expect(assert_json_parity.call(99.times.reduce([]) { |acc, _elem| [acc] })).not_to be_nil
+      expect(described_class.json_quote("safe".html_safe)).to be_nil
+      expect(described_class.json_quote(:sym)).to be_nil
+      expect(described_class.json_quote((+"caf\xE9").force_encoding("ISO-8859-1"))).to be_nil
+    end
+
+    it "falls back to to_json when a different JSON encoder is configured" do
+      encoder = Class.new(ActiveSupport::JSON::Encoding::JSONGemEncoder)
+      allow(ActiveSupport::JSON::Encoding).to receive(:json_encoder).and_return(encoder)
+      allow(described_class).to receive(:encode_json).and_call_original
+
+      expect(helper.structured_data_json({ a: "<b>" })).to eq({ a: "<b>" }.to_json)
+      expect(described_class).not_to have_received(:encode_json)
+    end
+
+    it "matches to_json across 1,000 randomized documents" do
+      rng = Random.new(424_242)
+      alphabet = ["a", "Z", "0", " ", "<", ">", "&", '"', "\\", "/", "\n", "\r", "\t", 0.chr,
+                  0x1f.chr, 0x7f.chr, "é", "😀", "漢", line_separator, paragraph_separator,
+                  0x2027.chr(Encoding::UTF_8), "—", "'", "{", "}", ":", ","]
+      random_string = -> { Array.new(rng.rand(0..24)) { alphabet.sample(random: rng) }.join }
+      out_of_domain = [1.25, Time.zone.at(0), "x".html_safe, 2**70, (+"caf\xE9").force_encoding("ISO-8859-1")]
+      random_value = lambda do |depth|
+        case rng.rand(depth > 3 ? 6 : 9)
+        when 0 then random_string.call
+        when 1 then random_string.call.to_sym
+        when 2 then rng.rand(-(2**63)..((2**63) - 1)) / (10**rng.rand(0..18))
+        when 3 then [nil, true, false].sample(random: rng)
+        when 4 then rng.rand < 0.01 ? out_of_domain.sample(random: rng) : random_string.call
+        when 5 then random_string.call
+        when 6, 7
+          Array.new(rng.rand(0..4)).to_h do
+            key = rng.rand < 0.5 ? random_string.call : random_string.call.to_sym
+            [key, random_value.call(depth + 1)]
+          end
+        else Array.new(rng.rand(0..4)) { random_value.call(depth + 1) }
+        end
+      end
+      native_hits = 0
+
+      1_000.times do |iteration|
+        value = random_value.call(0)
+        native_hits += 1 if assert_json_parity.call(value, "iter #{iteration}: #{value.inspect}")
+      end
+
+      expect(native_hits).to be > 900
+    end
+  end
+
+  describe "feed import pipeline native helpers" do
+    describe ".truncate_feed_xml_items" do
+      it "truncates RSS <item> and Atom <entry> feeds to max_items while preserving XML structure" do
+        rss = <<~XML
+          <?xml version="1.0" encoding="UTF-8"?>
+          <rss version="2.0">
+            <channel>
+              <title>Test Blog</title>
+              <item><title>Post 1</title><link>https://example.com/1</link></item>
+              <item><title>Post 2</title><link>https://example.com/2</link></item>
+              <item><title>Post 3</title><link>https://example.com/3</link></item>
+            </channel>
+          </rss>
+        XML
+
+        truncated = described_class.truncate_feed_xml_items(rss, 2)
+        parsed = Feedjira.parse(truncated)
+        expect(parsed.entries.map(&:title)).to eq(["Post 1", "Post 2"])
+
+        # Returns identical String object when item count <= max_items
+        expect(described_class.truncate_feed_xml_items(rss, 5)).to equal(rss)
+      end
+
+      it "ignores </entry> inside CDATA sections and comments" do
+        atom = <<~XML
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <!-- <entry><title>Commented out</title></entry> -->
+            <entry>
+              <title>First</title>
+              <content type="html"><![CDATA[<p>Literal </entry> inside CDATA</p>]]></content>
+            </entry>
+            <entry>
+              <title>Second</title>
+            </entry>
+          </feed>
+        XML
+
+        truncated = described_class.truncate_feed_xml_items(atom, 1)
+        expect(truncated).to include("First")
+        expect(truncated).to include("Literal </entry> inside CDATA")
+        expect(truncated).not_to include("Second")
+      end
+
+      it "matches legacy post-parse truncation across 1,000 randomized RSS and Atom feeds" do
+        rng = Random.new(20_261_029)
+
+        1_000.times do |i|
+          is_atom = rng.rand < 0.5
+          item_count = rng.rand(0..12)
+          max_items = rng.rand(1..8)
+          tag = is_atom ? "entry" : "item"
+
+          items = Array.new(item_count) do |idx|
+            cdata = rng.rand < 0.3 ? "<![CDATA[<p>Body #{idx} with </#{tag}> inside</p>]]>" : "Body #{idx}"
+            comment = rng.rand < 0.2 ? "<!-- <#{tag}><title>Fake</title></#{tag}> -->" : ""
+            "#{comment}<#{tag}><title>Item #{i}-#{idx}</title><description>#{cdata}</description></#{tag}>"
+          end.join("\n")
+
+          xml = if is_atom
+                  "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>F</title>#{items}</feed>"
+                else
+                  "<rss version=\"2.0\"><channel><title>F</title>#{items}</channel></rss>"
+                end
+
+          truncated = described_class.truncate_feed_xml_items(xml, max_items)
+          expected_titles = Array.new([item_count, max_items].min) { |idx| "Item #{i}-#{idx}" }
+          actual_titles = xml.scan(%r{<title>Item [^<]+</title>}).first(max_items)
+          truncated_titles = truncated.scan(%r{<title>Item [^<]+</title>})
+          expect(truncated_titles).to eq(actual_titles)
+          expect(truncated_titles.size).to eq(expected_titles.size)
+          expect(truncated).to end_with(is_atom ? "</feed>" : "</channel></rss>")
+        end
+      end
+    end
+
+    describe ".feed_html_content" do
+      let(:legacy_html_content) do
+        lambda do |content|
+          return false if content.blank?
+
+          block_tag_count = content.scan(/<\s*(p|div|h[1-6]|ul|ol|li|blockquote|pre|table|section|figure)[\s>]/i).size
+          return false if block_tag_count.zero?
+
+          paragraph_breaks = content.scan(/\n\s*\n/).size
+          block_tag_count > paragraph_breaks
+        end
+      end
+
+      it "matches the legacy HTML vs Markdown heuristic across samples and 1,000 randomized inputs" do
+        samples = [
+          "",
+          "Plain text content",
+          "<p>Paragraph 1</p><p>Paragraph 2</p>",
+          "### Heading\n\nParagraph 1\n\nParagraph 2",
+          "### Heading\n\nText\n\n<p style=\"text-align: center\">link</p>\n\nMore text",
+          "<div><h1>Title</h1>\n\n<p>Body</p></div>",
+        ]
+
+        samples.each do |sample|
+          expect(described_class.feed_html_content(sample)).to eq(legacy_html_content.call(sample)), sample.inspect
+        end
+
+        rng = Random.new(20_261_030)
+        tokens = [
+          "<p>text</p>", "<DIV class='x'>", "<h3>Title</h3>", "<ul><li>item</li></ul>",
+          "<blockquote>quote</blockquote>", "<pre>code</pre>", "<table><tr><td>1</td></tr></table>",
+          "<section>s</section>", "<figure>f</figure>", "<span>inline</span>", "<panything>",
+          "\n\n", "\n  \n", "### Markdown heading\n", "plain words "
+        ]
+        1_000.times do
+          str = Array.new(rng.rand(0..15)) { tokens.sample(random: rng) }.join
+          expect(described_class.feed_html_content(str)).to eq(legacy_html_content.call(str)), str.inspect
+        end
+      end
+    end
+
+    describe ".postprocess_feed_markdown" do
+      let(:legacy_postprocess_feed_markdown) do
+        lambda do |content|
+          content
+            .gsub("```\n\n```", "")
+            .gsub(/&nbsp;|\u00A0/, " ")
+            .gsub(/\{%\syoutube\s(.{11,18})\s%\}/) { |match| match.gsub("\\_", "_") }
+        end
+      end
+
+      it "strips empty code fences, normalizes nbsp entities/chars, and matches legacy across 1,000 random inputs" do
+        raw = "Intro\n```\n\n```\nHello&nbsp;world\u00A0there\n{% youtube dQw4w9WgXcQ\\_123 %}\nOutro"
+        expect(described_class.postprocess_feed_markdown(raw))
+          .to eq("Intro\n\nHello world there\n{% youtube dQw4w9WgXcQ_123 %}\nOutro")
+
+        rng = Random.new(20_261_031)
+        fragments = [
+          "```\n\n```", "```ruby\nputs 1\n```", "&nbsp;", "\u00A0", " normal text ",
+          "{% youtube dQw4w9WgXcQ\\_test %}", "{% youtube abcdefghijk\\_%}",
+          "{% youtube too_short\\_x %}", "{% youtube #{'a' * 30}\\_long %}", "\n"
+        ]
+        1_000.times do
+          sample = Array.new(rng.rand(1..12)) { fragments.sample(random: rng) }.join
+          expect(described_class.postprocess_feed_markdown(sample))
+            .to eq(legacy_postprocess_feed_markdown.call(sample)), sample.inspect
+        end
+      end
+    end
+
+    describe ".resolve_feed_markdown_images" do
+      let(:legacy_resolve_feed_markdown_images) do
+        lambda do |content, base_url, source_url|
+          source_dir = source_url.sub(%r{/[^/]*\z}, "")
+          resolve = lambda do |src|
+            src.start_with?("/") ? "#{base_url}#{src}" : "#{source_dir}/#{src}"
+          end
+          step1 = content.gsub(%r{(<img\s[^>]*?src=["'])(?!https?://)([^"']+)(["'])}) do
+            "#{Regexp.last_match(1)}#{resolve.call(Regexp.last_match(2))}#{Regexp.last_match(3)}"
+          end
+          step1.gsub(%r{(!\[[^\]]*\]\()(?!https?://)([^)]+)(\))}) do
+            "#{Regexp.last_match(1)}#{resolve.call(Regexp.last_match(2))}#{Regexp.last_match(3)}"
+          end
+        end
+      end
+
+      it "resolves root-relative and path-relative URLs and matches legacy across 1,000 random inputs" do
+        base = "https://blog.example.com"
+        source = "https://blog.example.com/2026/10/post-slug"
+        content = "![a](/img/one.png) ![b](two.jpg) <img src=\"/img/three.gif\"> " \
+                  "<img src=\"\" data-src=\"/img/lazy.png\"> ![c](https://cdn.example.com/four.png)"
+
+        resolved = described_class.resolve_feed_markdown_images(content, base, source)
+        expect(resolved).to eq(legacy_resolve_feed_markdown_images.call(content, base, source))
+
+        rng = Random.new(20_261_101)
+        pieces = [
+          "![alt](/root/img.png)", "![alt](rel/img.jpg)", "![](https://cdn.example.com/a.png)",
+          "<img src=\"/a/b.png\">", "<img alt='x' src='rel.gif'>", "<img src=\"https://example.com/x.png\">",
+          "<img src=\"\" data-src=\"/lazy.png\">", "<img src=\"https://example.com/1.png\" data-src=\"/2.png\">",
+          "plain text ![unclosed(abc) <img not-an-src>", " "
+        ]
+        1_000.times do
+          sample = Array.new(rng.rand(1..10)) { pieces.sample(random: rng) }.join(" ")
+          expect(described_class.resolve_feed_markdown_images(sample, base, source))
+            .to eq(legacy_resolve_feed_markdown_images.call(sample, base, source)), sample.inspect
+        end
+      end
+    end
+
+    describe ".format_feed_tags, .extract_feed_author, and .sanitize_feed_error" do
+      let(:legacy_format_tags) do
+        lambda do |categories|
+          Array(categories).first(4).map { |t| t.to_s.gsub(/[^[:alnum:]]/, "").slice(0, 20) }.join(",")
+        end
+      end
+
+      let(:legacy_extract_author) do
+        lambda do |str|
+          email = str[/[\w.+-]+@[\w.-]+\.\w+/]
+          name = str.sub(/<[^>]+>/, "").strip
+          [email, name]
+        end
+      end
+
+      let(:legacy_sanitize_error) do
+        lambda do |message|
+          message.to_s.gsub(%r{/[\w/.-]+\.rb:\d+}, "[path]").truncate(500)
+        end
+      end
+
+      it "formats up to 4 ASCII tags and matches legacy across 1,000 randomized tag arrays" do
+        expect(described_class.format_feed_tags(["Ruby on Rails!", "web-dev", "a" * 25, "t4", "t5"]))
+          .to eq("RubyonRails,webdev,#{'a' * 20},t4")
+        expect(described_class.format_feed_tags(["café"])).to be_nil
+
+        rng = Random.new(20_261_102)
+        tag_pool = ["ruby", "Ruby on Rails!", "web-dev_2026", "a" * 25, "c++", "100% pure", "", "café"]
+        1_000.times do
+          tags = Array.new(rng.rand(0..6)) { tag_pool.sample(random: rng) }
+          res = described_class.format_feed_tags(tags)
+          if tags.first(4).all?(&:ascii_only?)
+            expect(res).to eq(legacy_format_tags.call(tags)), tags.inspect
+          else
+            expect(res).to be_nil
+          end
+        end
+      end
+
+      it "extracts email and stripped name from author strings across 1,000 randomized inputs" do
+        expect(described_class.extract_feed_author("Alice Smith <alice+rss@example.com>"))
+          .to eq(["alice+rss@example.com", "Alice Smith"])
+        expect(described_class.extract_feed_author("Alice (alice@example.com.)"))
+          .to eq(["alice@example.com", "Alice (alice@example.com.)"])
+        expect(described_class.extract_feed_author("Alice (alice@example.com-x)"))
+          .to eq(["alice@example.com", "Alice (alice@example.com-x)"])
+        expect(described_class.extract_feed_author("Bob Jones"))
+          .to eq([nil, "Bob Jones"])
+
+        rng = Random.new(20_261_103)
+        names = ["Alice Smith", "Bob-Jones", "\"Carol D.\"", "  Dave  ", ""]
+        emails = [
+          "alice@example.com", "bob+tag@example.org", "carol_1@forem.local",
+          "dave@example.com.", "erin@example.org-x", "not-an-email"
+        ]
+        formats = [
+          ->(n, e) { "#{n} <#{e}>" },
+          ->(n, e) { "#{n} (#{e})" },
+          ->(n, e) { "#{e} (#{n})" },
+          ->(n, _e) { n },
+          ->(_n, e) { e },
+        ]
+        1_000.times do
+          sample = formats.sample(random: rng).call(names.sample(random: rng), emails.sample(random: rng))
+          expect(described_class.extract_feed_author(sample))
+            .to eq(legacy_extract_author.call(sample)), sample.inspect
+        end
+      end
+
+      it "sanitizes Ruby file paths and truncates long error messages across 1,000 randomized inputs" do
+        msg = "Failed at /Users/dev/app/services/feeds/import.rb:123:in `call'"
+        expect(described_class.sanitize_feed_error(msg)).to eq("Failed at [path]:in `call'")
+        expect(described_class.sanitize_feed_error("a" * 600).length).to eq(500)
+
+        rng = Random.new(20_261_104)
+        chunks = [
+          "Error in /Users/dev/forem/app/services/feeds/import.rb:42:in `block'",
+          "at /app/lib/markdown.rb:100",
+          "from /bundle/gems/ nokogiri-1.16/lib/nokogiri.rb:9",
+          "from /bundle/gems/feedjira-3.2/lib/feedjira.rb:15",
+          "https://example.com/app/test.rb",
+          "Some generic exception message with details " * 5,
+        ]
+        1_000.times do
+          sample = Array.new(rng.rand(1..15)) { chunks.sample(random: rng) }.join(" - ")
+          expect(described_class.sanitize_feed_error(sample))
+            .to eq(legacy_sanitize_error.call(sample)), sample.inspect
+        end
+      end
+    end
+  end
+
+  describe "ApplicationMetalController & BillboardEvent Kernels (forem_core::metal)" do
+    describe ".verify_authenticity_token" do
+      let(:csrf_harness) do
+        Class.new(ApplicationMetalController) do
+          attr_accessor :mock_path, :mock_method, :mock_real_token
+
+          def request
+            @request ||= Struct.new(:env, :path, :request_method).new(
+              { ActionController::RequestForgeryProtection::CSRF_TOKEN => mock_real_token },
+              mock_path || "/bb_tabulations",
+              mock_method || "POST",
+            )
+          end
+
+          def generate_global_masked(real_raw)
+            global = OpenSSL::HMAC.digest(OpenSSL::Digest.new("SHA256"), real_raw, "!real_csrf_token")
+            mask_token(global)
+          end
+
+          def generate_real_masked(real_raw)
+            mask_token(real_raw)
+          end
+
+          def generate_per_form_masked(real_raw, path, method)
+            per_form = OpenSSL::HMAC.digest(
+              OpenSSL::Digest.new("SHA256"), real_raw, "#{path.chomp('/')}##{method.downcase}"
+            )
+            mask_token(per_form)
+          end
+        end.new
+      end
+
+      it "verifies global, real, unmasked, and per-form CSRF tokens and matches Rails across 1,000 random inputs" do
+        real_raw = SecureRandom.random_bytes(32)
+        encoded_real = Base64.urlsafe_encode64(real_raw, padding: false)
+        csrf_harness.mock_real_token = encoded_real
+
+        global_masked = csrf_harness.generate_global_masked(real_raw)
+        real_masked = csrf_harness.generate_real_masked(real_raw)
+        per_form_masked = csrf_harness.generate_per_form_masked(real_raw, "/bb_tabulations/", "PATCH")
+
+        expect(
+          [
+            described_class.verify_authenticity_token(global_masked, encoded_real),
+            described_class.verify_authenticity_token(real_masked, encoded_real),
+            described_class.verify_authenticity_token(encoded_real, encoded_real),
+            described_class.verify_authenticity_token(per_form_masked, encoded_real, "/bb_tabulations/", "PATCH"),
+            described_class.verify_authenticity_token(per_form_masked, encoded_real, "/bb_tabulations", "POST"),
+            described_class.verify_authenticity_token("", encoded_real),
+            described_class.verify_authenticity_token("invalid!base64", encoded_real),
+            described_class.verify_authenticity_token(global_masked, "short"),
+          ],
+        ).to eq([true, true, true, true, false, false, false, nil])
+
+        rng = Random.new(20_261_103)
+        paths = ["/bb_tabulations", "/bb_tabulations/", "/page_views", "/feed_events/"]
+        methods = %w[POST PUT PATCH DELETE]
+
+        1_000.times do |i|
+          raw_key = rng.bytes(32)
+          enc_key = Base64.urlsafe_encode64(raw_key, padding: rng.rand < 0.3)
+          path = paths.sample(random: rng)
+          method = methods.sample(random: rng)
+          per_form_enabled = rng.rand < 0.5
+
+          csrf_harness.mock_real_token = enc_key
+          csrf_harness.mock_path = path
+          csrf_harness.mock_method = method
+          csrf_harness.request.path = path
+          csrf_harness.request.request_method = method
+          csrf_harness.request.env[ActionController::RequestForgeryProtection::CSRF_TOKEN] = enc_key
+          allow(csrf_harness).to receive(:per_form_csrf_tokens).and_return(per_form_enabled)
+
+          candidate = case i % 7
+                      when 0 then csrf_harness.generate_global_masked(raw_key)
+                      when 1 then csrf_harness.generate_real_masked(raw_key)
+                      when 2 then enc_key
+                      when 3 then csrf_harness.generate_per_form_masked(raw_key, path, method)
+                      when 4 then csrf_harness.generate_per_form_masked(raw_key, "/other", method)
+                      when 5 then Base64.urlsafe_encode64(rng.bytes(rng.rand(1..80)), padding: rng.rand < 0.5)
+                      else "bad-token-#{i}-!@#"
+                      end
+
+          native_res = if per_form_enabled
+                         described_class.verify_authenticity_token(candidate, enc_key, path, method)
+                       else
+                         described_class.verify_authenticity_token(candidate, enc_key)
+                       end
+          rails_res = ActionController::RequestForgeryProtection.instance_method(:valid_authenticity_token?)
+            .bind_call(csrf_harness, {}, candidate)
+
+          expect(native_res).to eq(rails_res), "iteration #{i}: candidate=#{candidate.inspect}"
+          expect(csrf_harness.valid_authenticity_token?({}, candidate)).to eq(rails_res)
+        end
+      end
+    end
+
+    describe ".verify_hs256_jwt" do
+      let(:secret) { Rails.application.secret_key_base }
+      let(:metal_controller) { ApplicationMetalController.new }
+
+      it "verifies HS256 JWT tokens, rejects invalid/expired tokens, and matches JWT.decode across 1,000 inputs" do
+        now_sec = Time.now.to_i
+        valid_token = JWT.encode({ "user_id" => 42, "exp" => now_sec + 300 }, secret, "HS256")
+        expired_token = JWT.encode({ "user_id" => 42, "exp" => now_sec - 10 }, secret, "HS256")
+        wrong_secret_token = JWT.encode({ "user_id" => 42 }, "wrong_secret", "HS256")
+
+        expect(described_class.verify_hs256_jwt(valid_token, secret, now_sec))
+          .to eq({ "user_id" => 42, "exp" => now_sec + 300 })
+        expect(described_class.verify_hs256_jwt(expired_token, secret, now_sec)).to be(false)
+        expect(described_class.verify_hs256_jwt(wrong_secret_token, secret, now_sec)).to be(false)
+        expect(described_class.verify_hs256_jwt("invalid.token", secret, now_sec)).to be(false)
+
+        # Uncommon registered claim (`nbf`) defers to Ruby `JWT.decode`
+        nbf_token = JWT.encode({ "user_id" => 42, "nbf" => now_sec - 10 }, secret, "HS256")
+        expect(described_class.verify_hs256_jwt(nbf_token, secret, now_sec)).to be_nil
+        expect(metal_controller.decode_auth_token(nbf_token)).to eq({ "user_id" => 42, "nbf" => now_sec - 10 })
+
+        rng = Random.new(20_261_104)
+        1_000.times do |i|
+          token = case i % 5
+                  when 0
+                    JWT.encode({ "user_id" => rng.rand(1..1_000_000) }, secret, "HS256")
+                  when 1
+                    JWT.encode(
+                      { "user_id" => rng.rand(1..1_000_000), "exp" => now_sec + rng.rand(10..3600) },
+                      secret,
+                      "HS256",
+                    )
+                  when 2
+                    JWT.encode(
+                      { "user_id" => rng.rand(1..1_000_000), "exp" => now_sec - rng.rand(1..3600) },
+                      secret,
+                      "HS256",
+                    )
+                  when 3
+                    JWT.encode({ "user_id" => rng.rand(1..1_000_000) }, "bad_secret_#{i}", "HS256")
+                  else
+                    "malformed.#{i}.token"
+                  end
+
+          expected = metal_controller.__send__(:legacy_decode_auth_token, token)
+          actual = metal_controller.decode_auth_token(token)
+          expect(actual).to eq(expected), "iteration #{i}: token=#{token}"
+        end
+      end
+    end
+
+    describe ".billboard_event_update_sql and .billboard_event_insert_sql" do
+      it "matches legacy_add_impression_seconds_sql across 1,000 randomized inputs" do
+        rng = Random.new(20_261_105)
+        id_samples = [1, 42, "99", "  123  ", "42px", "px42", "-5", "1_000", "1__000", "", "   ", nil, [1], { a: 1 }]
+        user_samples = [nil, 1, 777, "888", ""]
+
+        1_000.times do |i|
+          id = id_samples.sample(random: rng)
+          uid = user_samples.sample(random: rng)
+          secs = rng.rand(1..60)
+          now = Time.at(1_700_000_000 + rng.rand(0..100_000_000), rng.rand < 0.2 ? 0 : rng.rand(1..999_999)).utc
+          throttle = rng.rand(1..30).seconds
+
+          expected = BillboardEvent.__send__(
+            :legacy_add_impression_seconds_sql,
+            id: id, user_id: uid, now: now, seconds: secs, throttle: throttle,
+          )
+          actual = BillboardEvent.build_add_impression_seconds_sql(
+            id: id, user_id: uid, now: now, seconds: secs, throttle: throttle,
+          )
+          expect(actual).to eq(expected), "iteration #{i}: id=#{id.inspect} uid=#{uid.inspect}"
+        end
+      end
+
+      it "matches legacy_create_with_async_commit_sql across 1,000 randomized inputs and supports inline EXISTS" do
+        billboard = Billboard.new(id: 555)
+        now = Time.utc(2026, 11, 3, 17, 30, 0, 123_456)
+
+        # Inline WHERE EXISTS when billboard_id is passed without a Billboard model instance
+        inline_sql = BillboardEvent.build_create_with_async_commit_sql(
+          {
+            billboard_id: "555",
+            category: "impression",
+            context_type: "home",
+            user_id: 77,
+            article_id: "42",
+            geolocation: "US-NY",
+            user_agent: "Mozilla/5.0's test"
+          },
+          now: now,
+        )
+        expect(inline_sql).to include("SELECT 42, 'impression', 'home', 1")
+        expect(inline_sql).to end_with(
+          'WHERE EXISTS (SELECT 1 FROM "display_ads" WHERE "display_ads"."id" = 555) RETURNING "id"',
+        )
+
+        rng = Random.new(20_261_106)
+        categories = %w[impression click signup conversion invalid_cat] + [nil]
+        contexts = %w[home article email embed invalid_ctx] + [nil]
+        geos = [nil, "US-NY", "CA-ON", "O'Brien"]
+        uas = [nil, "Mozilla/5.0 (Macintosh)", "Custom'Agent\\1.0", ""]
+        article_ids = [nil, 42, "100", "", [1]]
+
+        1_000.times do |i|
+          cat = categories.sample(random: rng)
+          ctx = contexts.sample(random: rng)
+          # Use anonymous user for signup/conversion so legacy validation doesn't need DB queries
+          uid = %w[signup conversion].include?(cat) ? nil : [nil, 12, "34"].sample(random: rng)
+          attrs = {
+            billboard: rng.rand < 0.15 ? nil : billboard,
+            category: cat,
+            context_type: ctx,
+            user_id: uid,
+            article_id: article_ids.sample(random: rng),
+            geolocation: geos.sample(random: rng),
+            user_agent: uas.sample(random: rng)
+          }
+          ts = Time.at(1_700_000_000 + rng.rand(0..100_000_000), rng.rand < 0.2 ? 0 : rng.rand(1..999_999)).utc
+
+          expected = BillboardEvent.__send__(:legacy_create_with_async_commit_sql, attrs, now: ts)
+          actual = BillboardEvent.build_create_with_async_commit_sql(attrs, now: ts)
+          expect(actual).to eq(expected), "iteration #{i}: attrs=#{attrs.inspect}"
+        end
+      end
+    end
+
+    describe ".origin_in_comma_list, .valid_uuid, and .feed_events_advisory_lock_key" do
+      it "matches legacy Ruby implementations across 1,000 randomized inputs" do
+        rng = Random.new(20_261_107)
+        origins_pool = [
+          "https://embed.example.com", "https://other.example.com",
+          "https://dev.to", "http://localhost:3000", ""
+        ]
+
+        1_000.times do |i|
+          raw_list = Array.new(rng.rand(0..5)) { "  #{origins_pool.sample(random: rng)} \t" }.join(",")
+          candidate = origins_pool.sample(random: rng)
+          expected_origin = raw_list.to_s.split(",").map(&:strip).reject(&:empty?).include?(candidate)
+          expect(described_class.origin_in_comma_list(candidate, raw_list)).to eq(expected_origin)
+
+          uuid_candidate = case i % 4
+                           when 0 then SecureRandom.uuid
+                           when 1 then SecureRandom.uuid.upcase
+                           when 2 then "#{SecureRandom.uuid}x"
+                           else "not-a-uuid-#{i}"
+                           end
+          expect(described_class.valid_uuid(uuid_candidate))
+            .to eq(Feeds::RecordConfigVisit::UUID_PATTERN.match?(uuid_candidate))
+          expect(Feeds::RecordConfigVisit.valid_uuid?(uuid_candidate))
+            .to eq(Feeds::RecordConfigVisit::UUID_PATTERN.match?(uuid_candidate))
+
+          uid = rng.rand(-1_000_000..10_000_000)
+          expected_lock = Digest::SHA256.digest("feed_events:#{uid}").unpack1("q>")
+          expect(described_class.feed_events_advisory_lock_key(uid)).to eq(expected_lock)
+        end
+      end
+    end
+
+    describe ".valid_request_origin (ValidRequest#valid_request_origin?)" do
+      let(:harness_class) do
+        Class.new do
+          include ValidRequest
+
+          attr_accessor :mock_request
+
+          def request
+            mock_request
+          end
+        end
+      end
+
+      let(:mock_req_class) do
+        Struct.new(:referer, :origin, :base_url, :host, :port)
+      end
+
+      it "matches legacy_valid_request_origin? across 1,000 randomized inputs and handles null_origin" do
+        harness = harness_class.new
+        rng = Random.new(20_261_108)
+        referers = [
+          nil, "", "   ",
+          "https://dev.to/ben/some-post",
+          "http://dev.to/ben/some-post",
+          "https://dev.to:3000/feed",
+          "http://localhost:3000/page",
+          "https://evil.example.com/phish",
+          "https://Sub.Dev.To:8080/path?q=1#frag",
+          "mailto:user@example.com",
+          "not a valid url [::1"
+        ]
+        origins = [
+          nil, "null", "https://dev.to", "http://dev.to",
+          "https://dev.to:3000", "http://localhost:3000",
+          "https://evil.example.com", "https://sub.dev.to:8080"
+        ]
+        hosts = ["dev.to", "localhost", "sub.dev.to", "evil.example.com"]
+        ports = [80, 443, 3000, 8080]
+        base_urls = [
+          "https://dev.to", "http://dev.to",
+          "https://dev.to:3000", "http://localhost:3000",
+          "https://sub.dev.to:8080"
+        ]
+
+        1_000.times do |i|
+          ref = referers.sample(random: rng)
+          orig = origins.sample(random: rng)
+          host = hosts.sample(random: rng)
+          port = ports.sample(random: rng)
+          base = base_urls.sample(random: rng)
+
+          harness.mock_request = mock_req_class.new(
+            ref,
+            orig,
+            base,
+            host,
+            port,
+          )
+
+          if ref.blank? && orig == "null"
+            expect { harness.__send__(:evaluate_request_origin) }
+              .to raise_error(ActionController::InvalidAuthenticityToken)
+            expect { harness.__send__(:legacy_valid_request_origin?) }
+              .to raise_error(ActionController::InvalidAuthenticityToken)
+          else
+            expected = harness.__send__(:legacy_valid_request_origin?)
+            actual = harness.__send__(:evaluate_request_origin)
+            expect(actual).to eq(expected),
+                              "iteration #{i}: ref=#{ref.inspect} orig=#{orig.inspect} " \
+                              "base=#{base.inspect} host=#{host.inspect} port=#{port.inspect}"
+          end
+        end
+      end
+    end
+
+    describe ".extract_referrer_domain_and_path (PageView#extract_domain_and_path)" do
+      it "matches legacy_extract_domain_and_path across 1,000 randomized referrer URLs" do
+        rng = Random.new(20_261_109)
+        referrers = [
+          "https://www.google.com/search?q=ruby+rust",
+          "https://news.ycombinator.com/item?id=12345",
+          "https://dev.to/ben/hello-world#comments",
+          "https://sub.blog.co.uk/posts/2026/11/03?utm_source=dev",
+          "https://someone.github.io/post",
+          "https://myblog.blogspot.com/entry",
+          "https://myapp.vercel.app/page",
+          "http://localhost:3000/internal",
+          "https://192.168.1.1/admin",
+          "https://github.com",
+          "https://github.com/",
+          "https://t.co/abc123XYZ",
+          "android-app://com.google.android.googlequicksearchbox/",
+          "https://example.invalidtld/some/path",
+        ]
+
+        expect(described_class.extract_referrer_domain_and_path("https://someone.github.io/post"))
+          .to eq(["github.io", "/post"])
+
+        1_000.times do |i|
+          ref = if i % 5 == 0
+                  "https://sub#{i % 20}.example.com/path/#{i}?ref=1"
+                else
+                  referrers.sample(random: rng)
+                end
+
+          pv_legacy = PageView.new(referrer: ref)
+          pv_legacy.__send__(:legacy_extract_domain_and_path)
+
+          pv_native = PageView.new(referrer: ref)
+          pv_native.__send__(:extract_domain_and_path)
+
+          expect([pv_native.domain, pv_native.path])
+            .to eq([pv_legacy.domain, pv_legacy.path]), "iteration #{i}: ref=#{ref.inspect}"
+        end
+      end
+    end
+
+    describe ".match_metal_telemetry_route and .billboard_event_create_from_json_sql" do
+      it "classifies metal telemetry routes and rejects non-matching paths or methods", :aggregate_failures do
+        expect(described_class.match_metal_telemetry_route("PATCH", "/bb_tabulations/42"))
+          .to eq([:billboard_update, "42"])
+        expect(described_class.match_metal_telemetry_route("POST", "/bb_tabulations"))
+          .to eq([:billboard_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/billboard_events/"))
+          .to eq([:billboard_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/display_ad_events"))
+          .to eq([:billboard_create, nil])
+        expect(described_class.match_metal_telemetry_route("PUT", "/page_views/12345"))
+          .to eq([:page_view_update, "12345"])
+        expect(described_class.match_metal_telemetry_route("PATCH", "/page_views/12345"))
+          .to eq([:page_view_update, "12345"])
+        expect(described_class.match_metal_telemetry_route("POST", "/page_views"))
+          .to eq([:page_view_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/fallback_activity_recorder"))
+          .to eq([:ga_event_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/fallback_activity_recorder/"))
+          .to eq([:ga_event_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/feed_events"))
+          .to eq([:feed_events_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/feed_events/"))
+          .to eq([:feed_events_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/feed_config_visits"))
+          .to eq([:feed_config_visits_create, nil])
+        expect(described_class.match_metal_telemetry_route("POST", "/feed_config_visits/"))
+          .to eq([:feed_config_visits_create, nil])
+        expect(
+          [
+            described_class.match_metal_telemetry_route("GET", "/bb_tabulations"),
+            described_class.match_metal_telemetry_route("GET", "/feed_events"),
+            described_class.match_metal_telemetry_route("PATCH", "/bb_tabulations/42/extra"),
+          ],
+        ).to eq([nil, nil, nil])
+      end
+
+      it "matches BillboardEvent.build_create_with_async_commit_sql across 1,000 randomized JSON payloads" do
+        sample_now = Time.utc(2026, 11, 3, 18, 0, 0, 123_456)
+        ascii_8bit_json = '{"billboard_event":{"billboard_id":555,"category":"impression","context_type":"home"}}'.b
+        ascii_8bit_outcome = described_class.billboard_event_create_from_json_sql(
+          ascii_8bit_json, 42, "US-NY".b, "Mozilla/5.0".b, false, sample_now
+        )
+        expect(ascii_8bit_outcome).to be_an(Array)
+        expect(ascii_8bit_outcome.first).to include("'Mozilla/5.0'")
+
+        ascii_8bit_insert = described_class.billboard_event_insert_sql(
+          [
+            555, "impression", "home", 42, nil, "US-NY".b, "Mozilla/5.0".b,
+            1, 10, sample_now.tv_sec, sample_now.usec, true
+          ],
+        )
+        expect(ascii_8bit_insert).to be_a(String)
+        expect(ascii_8bit_insert).to include("'Mozilla/5.0'")
+
+        rng = Random.new(20_261_110)
+        categories = %w[impression click signup conversion invalid_cat]
+        contexts = %w[home article email embed invalid_ctx]
+        geos = [nil, "US-NY", "CA-ON", "O'Brien"]
+        uas = [nil, "Mozilla/5.0 (Macintosh)", "Custom'Agent\\1.0"]
+
+        1_000.times do |i|
+          bb_id = [42, "99", "", nil, "not_an_int"].sample(random: rng)
+          cat = categories.sample(random: rng)
+          ctx = contexts.sample(random: rng)
+          art_id = [nil, 100, "205", ""].sample(random: rng)
+          is_embed = rng.rand < 0.25
+          uid = is_embed || %w[signup conversion].include?(cat) ? nil : [nil, 77].sample(random: rng)
+          geo = geos.sample(random: rng)
+          ua = uas.sample(random: rng)
+          now = Time.at(1_700_000_000 + rng.rand(0..100_000_000), rng.rand(1..999_999)).utc
+
+          event_key = rng.rand < 0.8 ? "billboard_event" : "display_ad_event"
+          payload = {
+            event_key => {
+              "billboard_id" => bb_id,
+              "category" => cat,
+              "context_type" => ctx,
+              "article_id" => art_id
+            }
+          }
+          json = JSON.generate(payload)
+
+          outcome = described_class.billboard_event_create_from_json_sql(
+            json, uid, geo, ua, is_embed, now
+          )
+
+          if bb_id.to_s.strip.empty?
+            expect(outcome).to eq(:blank_id), "iteration #{i}: expected :blank_id for #{json}"
+          else
+            expected_sql = BillboardEvent.build_create_with_async_commit_sql(
+              {
+                billboard_id: bb_id.to_s,
+                category: cat,
+                context_type: is_embed ? BillboardEvent::CONTEXT_TYPE_EMBED : ctx,
+                user_id: is_embed ? nil : uid,
+                article_id: art_id.to_s.strip.empty? ? nil : art_id,
+                geolocation: geo,
+                user_agent: ua
+              },
+              now: now,
+            )
+            expect(outcome).to eq([expected_sql || :invalid, bb_id.to_s]), "iteration #{i}: json=#{json}"
+          end
+        end
+      end
+
+      it "extracts GA4 fallback page_view params and matches GaEventsController across 1,000 randomized payloads" do
+        expect(described_class.extract_ga_event_params("", "https://dev.to", nil)).to eq(:invalid)
+        expect(described_class.extract_ga_event_params("{bad", "https://dev.to", nil)).to eq(:invalid)
+        expect(described_class.extract_ga_event_params('{"document_title":"\\u0041"}', "https://dev.to", 1)).to be_nil
+
+        rng = Random.new(20_261_111)
+        titles = [nil, "Hello World", "Forem \"Rust\" & Rails", "Path\\to\\doc\nline2", "日本語 🚀"]
+        paths = [nil, "/", "/ben", "/ben/post-1?foo=bar"]
+        langs = [nil, "en", "en-US", "fr-FR"]
+        referrers = [nil, "https://dev.to/feed", "https://google.com/search?q=rust", "https://example.org/"]
+        uas = [nil, "Mozilla/5.0 (Macintosh; Intel Mac OS X)", "Custom\"Agent\\1.0"]
+        viewports = [nil, "900x1440", "800x600"]
+        resolutions = [nil, "1080x1920", "1440x2560"]
+        encodings = [nil, "UTF-8", "ISO-8859-1"]
+
+        1_000.times do |i|
+          app_url = rng.rand < 0.5 ? "https://dev.to" : "https://forem.test"
+          user_id = rng.rand < 0.5 ? nil : rng.rand(1..500_000)
+          payload = {
+            "document_title" => titles.sample(random: rng),
+            "document_path" => paths.sample(random: rng),
+            "path" => paths.sample(random: rng),
+            "user_language" => langs.sample(random: rng),
+            "referrer" => referrers.sample(random: rng),
+            "user_agent" => uas.sample(random: rng),
+            "viewport_size" => viewports.sample(random: rng),
+            "screen_resolution" => resolutions.sample(random: rng),
+            "document_encoding" => encodings.sample(random: rng)
+          }.compact
+
+          json_body = JSON.generate(payload)
+          actual = described_class.extract_ga_event_params(json_body, app_url, user_id)
+
+          ref = payload["referrer"]
+          expected = {
+            "page_title" => payload["document_title"],
+            "page_location" => payload["document_path"],
+            "page_path" => payload["path"],
+            "user_id" => user_id,
+            "user_language" => payload["user_language"],
+            "referrer" => ref && !ref.start_with?(app_url) ? ref : nil,
+            "user_agent" => payload["user_agent"],
+            "viewport_size" => payload["viewport_size"],
+            "screen_resolution" => payload["screen_resolution"],
+            "document_encoding" => payload["document_encoding"],
+            "data_source" => "web"
+          }
+
+          expect(actual).to eq(expected), "iteration #{i}: json=#{json_body}"
+        end
+      end
+
+      it "validates and normalizes FeedEvent batches and matches BulkUpsert#legacy_valid_events across 1,000 batches" do
+        upsert_instance = FeedEvents::BulkUpsert.new([])
+        rng = Random.new(20_261_112)
+        categories = [
+          :impression, :click, :reaction, :comment, :extended_pageview,
+          "impression", "click", "extended_pageview",
+          0, 1, 2, 3, 4, 5, "0", "1", :not_a_real_category, "", nil
+        ]
+        contexts = [
+          FeedEvent::CONTEXT_TYPE_HOME,
+          FeedEvent::CONTEXT_TYPE_TAG,
+          FeedEvent::CONTEXT_TYPE_EMAIL,
+          FeedEvent::CONTEXT_TYPE_SIDEBAR,
+          "search",
+          "invalid_ctx",
+          "",
+          nil,
+        ]
+        positions = [1, 4, 20, "7", 0, -3, "", nil]
+        article_ids = [100, "205", 0, -1, nil]
+        user_ids = [42, nil, 0, -5]
+        feed_config_ids = [nil, 9, "12"]
+
+        1_000.times do |i|
+          batch = Array.new(rng.rand(1..8)) do
+            ev_id = case rng.rand(4)
+                    when 0 then SecureRandom.uuid
+                    when 1 then SecureRandom.uuid.upcase
+                    when 2 then "invalid-uuid"
+                    end
+            raw = {
+              article_id: article_ids.sample(random: rng),
+              article_position: positions.sample(random: rng),
+              category: categories.sample(random: rng),
+              context_type: contexts.sample(random: rng),
+              user_id: user_ids.sample(random: rng),
+              feed_config_id: feed_config_ids.sample(random: rng),
+              event_id: ev_id
+            }
+            rng.rand < 0.5 ? raw.stringify_keys : raw
+          end
+
+          actual = described_class.validate_and_normalize_feed_events(batch)
+          expected_models = upsert_instance.__send__(:legacy_valid_events, batch)
+          expected = expected_models.map do |m|
+            {
+              article_position: m.article_position,
+              category: m.category,
+              context_type: m.context_type,
+              article_id: m.article_id,
+              user_id: m.user_id,
+              feed_config_id: m.feed_config_id,
+              event_id: m.event_id
+            }
+          end
+
+          expect(actual).to eq(expected), "iteration #{i}: batch=#{batch.inspect}"
+        end
+      end
+
+      it "encodes HS256 JWTs matching JWT.encode across 1,000 randomized payloads" do
+        rng = Random.new(20_261_113)
+        secrets = [
+          Rails.application.secret_key_base,
+          "short_secret",
+          "a" * 128,
+        ]
+        1_000.times do |i|
+          user_id = rng.rand(1..10_000_000)
+          exp = rng.rand(1_700_000_000..1_900_000_000)
+          secret = secrets.sample(random: rng)
+
+          actual = described_class.encode_hs256_jwt(user_id, exp, secret)
+          expected = JWT.encode({ user_id: user_id, exp: exp }, secret)
+          expect(actual).to eq(expected), "iteration #{i}: user_id=#{user_id} exp=#{exp}"
+        end
+      end
+
+      it "masks CSRF tokens matching Rails global CSRF token masking across 1,000 iterations" do
+        rng = Random.new(20_261_114)
+        1_000.times do |i|
+          raw_real = rng.bytes(32)
+          encoded_real = Base64.urlsafe_encode64(raw_real, padding: false)
+          pad = rng.bytes(32)
+
+          actual = described_class.mask_authenticity_token(encoded_real, pad)
+          global_token = OpenSSL::HMAC.digest(OpenSSL::Digest.new("SHA256"), raw_real, "!real_csrf_token")
+          xored = pad.bytes.zip(global_token.bytes).map { |a, b| (a ^ b).chr }.join
+          expected = Base64.urlsafe_encode64(pad + xored, padding: false)
+
+          expect(actual).to eq(expected), "iteration #{i}"
+          expect(described_class.verify_authenticity_token(actual, encoded_real)).to be(true)
+        end
+      end
+
+      it "parses AuthPass origins and CSP strings matching AuthPassController across 1,000 inputs" do
+        auth_pass_controller = AuthPassController.new
+        rng = Random.new(20_261_115)
+        schemes = ["https://", "http://", "HTTPS://", "HTTP://", ""]
+        hosts = ["forem.com", "Blog.MyOrg.com", "sub-1.dev.to", "the-other-domain.com"]
+        ports = ["", ":80", ":443", ":3000", ":8443"]
+        paths = ["", "/", "/auth_pass/iframe?passed_domain=test", "/some/path#frag"]
+
+        1_000.times do |i|
+          scheme = schemes.sample(random: rng)
+          host = hosts.sample(random: rng)
+          port = scheme.empty? ? "" : ports.sample(random: rng)
+          path = scheme.empty? ? "" : paths.sample(random: rng)
+          raw = "#{scheme}#{host}#{port}#{path}"
+
+          actual = described_class.parse_auth_pass_origin(raw)
+          expected = auth_pass_controller.__send__(:legacy_parse_origin_host_and_csp, raw)
+          expect(actual).to eq(expected), "iteration #{i}: raw=#{raw}"
+        end
+      end
+
+      it "builds base_data JSON and bulk follow JSON matching ActiveSupport::JSON.encode across 1,000 iterations" do
+        follows_controller = FollowsController.new
+        rng = Random.new(20_261_116)
+        geos = [nil, "US-NY", "CA-ON", "DE"]
+
+        1_000.times do |i|
+          bcast = rng.rand < 0.5 ? nil : { title: "Hello <world> & #{i}", html: "<p>Test</p>" }.to_json
+          token = Base64.urlsafe_encode64(rng.bytes(64), padding: false)
+
+          if rng.rand < 0.5
+            actual_base = described_class.build_base_data_json(
+              broadcast: bcast,
+              param: "authenticity_token",
+              token: token,
+            )
+            expected_base = {
+              broadcast: bcast,
+              param: :authenticity_token,
+              token: token
+            }.to_json
+          else
+            u_json = { id: i + 1, name: "User <#{i}> & Co", trusted: rng.rand < 0.5 }.to_json
+            geo = geos.sample(random: rng)
+            optin = rng.rand < 0.5
+            creator = rng.rand < 0.5
+            actual_base = described_class.build_base_data_json(
+              broadcast: bcast,
+              param: "authenticity_token",
+              token: token,
+              user: u_json,
+              client_geolocation: geo,
+              default_email_optin_allowed: optin,
+              creator: creator,
+            )
+            expected_base = {
+              broadcast: bcast,
+              param: :authenticity_token,
+              token: token,
+              user: u_json,
+              client_geolocation: geo,
+              default_email_optin_allowed: optin,
+              creator: creator
+            }.to_json
+          end
+          expect(actual_base).to eq(expected_base), "base_data iteration #{i}"
+
+          viewer_id = rng.rand(1..50)
+          is_user = rng.rand < 0.7
+          len = rng.rand(1..12)
+          ids = Array.new(len) { rng.rand(1..60) }
+          fwd = Array.new(len) { rng.rand < 0.5 }
+          rev = is_user ? Array.new(len) { rng.rand < 0.5 } : []
+
+          actual_follow = described_class.resolve_bulk_follow_json(viewer_id, is_user, ids, fwd, rev)
+          expected_follow = follows_controller.__send__(
+            :legacy_resolve_bulk_follow, viewer_id, is_user, ids, fwd, rev
+          ).to_json
+          expect(actual_follow).to eq(expected_follow), "bulk_follow iteration #{i}"
+        end
+      end
+    end
+  end
+
+  describe ".extract_liquid_embed_tags" do
+    let(:liquid_tag_regex) { /\{%\s*([a-zA-Z0-9_]+)\s+(.*?)\s*%\}/ }
+
+    let(:legacy_extract_liquid_embed_tags) do
+      lambda do |content|
+        stripped = content.to_s.gsub(/```.*?```/m, "").gsub(/`.*?`/, "")
+        stripped.scan(liquid_tag_regex).map do |match|
+          tag_name = match[0].downcase
+          options = match[1].strip
+          url = options.split.first || options
+          [tag_name, url, options]
+        end.uniq
+      end
+    end
+
+    it "extracts deduplicated liquid tags while skipping fenced and inline code" do
+      markdown = <<~MD
+        Hello world!
+        {% YOUTUBE synthetic_video %}
+        {% user synthetic_user %}
+        ```ruby
+        {% youtube ignored_fenced %}
+        ```
+        Inline `{% tag ignored_inline %}` here.
+        {% youtube synthetic_video %}
+        {% embed https://example.com/synthetic_user/post extra_arg %}
+      MD
+
+      expect(described_class.extract_liquid_embed_tags(markdown)).to eq(
+        legacy_extract_liquid_embed_tags.call(markdown),
+      )
+    end
+
+    it "returns nil for non-String or invalid UTF-8 inputs" do
+      expect(described_class.extract_liquid_embed_tags(nil)).to be_nil
+      expect(described_class.extract_liquid_embed_tags(123)).to be_nil
+      invalid = (+"{% user test %}\xFF").force_encoding(Encoding::UTF_8)
+      expect(described_class.extract_liquid_embed_tags(invalid)).to be_nil
+    end
+
+    it "preserves first occurrence order and options when deduplicating many mixed-case tags" do
+      tags = Array.new(4_096) { |i| "{% TAG synthetic#{i} %}" }
+      markdown = (tags + tags.map(&:downcase) + ["{% tag synthetic0 extra %}"]).join("\n")
+
+      expect(described_class.extract_liquid_embed_tags(markdown)).to eq(
+        legacy_extract_liquid_embed_tags.call(markdown),
+      )
+    end
+
+    it "handles long lines of unclosed tags in linear time while preserving nested and multiline matches" do
+      unclosed_line = "{% tag x " * 16_000
+      raw_wrapped = "{% raw %}\n#{unclosed_line}\n{% endraw %}"
+      multiline_after_unclosed = "#{unclosed_line}\n{% user\nsynthetic_user %}\n{% tag opt1 opt2\n  %}"
+      nested_multiline = "{% bad unclosed {% user\nsynthetic_user %}\n{% tag opt1 opt2\n  %}"
+
+      [unclosed_line, raw_wrapped, multiline_after_unclosed, nested_multiline].each do |doc|
+        expect(described_class.extract_liquid_embed_tags(doc)).to eq(
+          legacy_extract_liquid_embed_tags.call(doc),
+        )
+      end
+    end
+
+    it "matches the Ruby reference across 1,000 randomized Markdown documents" do
+      rng = Random.new(424_242)
+      tag_names = %w[youtube USER twitter comment tag podcast organization org_posts embed]
+      urls = %w[synthetic_video synthetic_user https://example.com/synthetic_user/hello test_org ruby]
+      extras = ["", " foo", " bar baz", "   "]
+
+      1_000.times do |i|
+        parts = Array.new(rng.rand(1..8)) do
+          case rng.rand(6)
+          when 0
+            "Plain text paragraph #{rng.rand(100)} 🚀"
+          when 1
+            "{% #{tag_names.sample(random: rng)} #{urls.sample(random: rng)}#{extras.sample(random: rng)} %}"
+          when 2
+            "```ruby\n{% #{tag_names.sample(random: rng)} #{urls.sample(random: rng)} %}\n```"
+          when 3
+            "`{% #{tag_names.sample(random: rng)} #{urls.sample(random: rng)} %}`"
+          when 4
+            "{% #{tag_names.sample(random: rng)} \n #{urls.sample(random: rng)} %}"
+          else
+            "Unclosed `backtick or {% broken tag"
+          end
+        end
+        doc = parts.join("\n")
+
+        actual = described_class.extract_liquid_embed_tags(doc)
+        expected = legacy_extract_liquid_embed_tags.call(doc)
+        expect(actual).to eq(expected), "iteration #{i}: doc=#{doc.inspect}"
+      end
+    end
+  end
+
+  describe ".extract_markdown_webpage_urls" do
+    let(:url_regex) { %r{https?://[^\s<>"{}|\\^`\[\]]+} }
+
+    let(:legacy_extract_webpage_urls) do
+      lambda do |content|
+        stripped = content.to_s
+          .gsub(/```.*?```/m, "")
+          .gsub(/`.*?`/, "")
+          .gsub(/\{%.*?%\}/, "")
+        urls = stripped.scan(url_regex)
+        urls.map! { |u| u.gsub(/[.,:;!?)]+$/, "") }
+        urls.uniq
+      end
+    end
+
+    it "extracts deduplicated URLs outside code and liquid tags and strips trailing punctuation" do
+      markdown = <<~MD
+        Visit [Example](https://example.com/path?a=1&b=2)!
+        Or http://test.org/doc, and https://example.com/path?a=1&b=2.
+        ```
+        https://ignored-fence.com/a
+        ```
+        Inline `https://ignored-inline.com/b` and {% embed https://ignored-liquid.com/c %}.
+      MD
+
+      expect(described_class.extract_markdown_webpage_urls(markdown)).to eq(
+        legacy_extract_webpage_urls.call(markdown),
+      )
+    end
+
+    it "returns nil for non-String or invalid UTF-8 inputs" do
+      expect(described_class.extract_markdown_webpage_urls(nil)).to be_nil
+      invalid = (+"https://example.com\xFF").force_encoding(Encoding::UTF_8)
+      expect(described_class.extract_markdown_webpage_urls(invalid)).to be_nil
+    end
+
+    it "preserves first occurrence order for many unique and repeated URLs" do
+      urls = Array.new(4_096) { |i| "https://example.com/page#{i}" }
+      markdown = (urls + urls.reverse).join(" ")
+
+      expect(described_class.extract_markdown_webpage_urls(markdown)).to eq(urls)
+    end
+
+    it "matches the Ruby reference across 1,000 randomized Markdown documents" do
+      rng = Random.new(424_243)
+      hosts = %w[https://example.com http://dev.to https://rust-lang.org/learn http://test.io/a/b]
+      puncts = ["", ".", ",", ":", ";", "!", "?", ")", ").", "?!"]
+
+      1_000.times do |i|
+        parts = Array.new(rng.rand(1..8)) do
+          url = "#{hosts.sample(random: rng)}/#{rng.rand(20)}#{puncts.sample(random: rng)}"
+          case rng.rand(6)
+          when 0
+            "Check out #{url} in text"
+          when 1
+            "[link](#{url})"
+          when 2
+            "```\n#{url}\n```"
+          when 3
+            "`#{url}`"
+          when 4
+            "{% embed #{url} %}"
+          else
+            "Unclosed `#{url} or http:// or https://."
+          end
+        end
+        doc = parts.join("\n")
+
+        actual = described_class.extract_markdown_webpage_urls(doc)
+        expected = legacy_extract_webpage_urls.call(doc)
+        expect(actual).to eq(expected), "iteration #{i}: doc=#{doc.inspect}"
+      end
+    end
+  end
+
+  describe ".extract_markdown_and_html_image_urls" do
+    let(:legacy_extract_image_urls) do
+      lambda do |markdown_text, stored_image_url|
+        markdown_pattern = /!\[.*?\]\((.*?)\)/
+        html_pattern = /<img.*?src=["'](.*?)["']/
+        all_urls = markdown_text.scan(markdown_pattern).flatten + markdown_text.scan(html_pattern).flatten
+        all_urls.reject { |url| !stored_image_url.empty? && url.include?(stored_image_url) }.uniq
+      end
+    end
+
+    it "extracts markdown and HTML image URLs in order while excluding stored S3 URLs" do
+      s3_prefix = "https://synthetic-bucket.s3.amazonaws.com"
+      md = <<~MD
+        ![alt](https://example.com/a.png)
+        ![stored](#{s3_prefix}/uploads/1.png)
+        <img alt="b" src="https://example.com/b.jpg">
+        <img src='https://example.com/a.png'>
+        <img src="#{s3_prefix}/uploads/2.jpg">
+      MD
+
+      expect(described_class.extract_markdown_and_html_image_urls(md, s3_prefix)).to eq(
+        legacy_extract_image_urls.call(md, s3_prefix),
+      )
+    end
+
+    it "returns nil for non-String or invalid UTF-8 inputs" do
+      expect(described_class.extract_markdown_and_html_image_urls(nil, "")).to be_nil
+      expect(described_class.extract_markdown_and_html_image_urls("![a](b)", nil)).to be_nil
+    end
+
+    it "matches Ruby for long image lines, duplicates, exclusions, and newline boundaries" do
+      images = Array.new(4_096) { |i| "![alt](https://example.com/image#{i}.png)" }.join(" ")
+      html = Array.new(4_096) { |i| "<img src='https://example.com/image#{i}.png'>" }.join(" ")
+      markdown = "#{html}\n![broken\n](ignored) #{images}\n<img src='broken\nignored'>\n" \
+                 "<img src='https://example.com/last.png'>\n#{images}"
+      excluded = "https://example.com/image0.png"
+
+      expect(described_class.extract_markdown_and_html_image_urls(markdown, excluded)).to eq(
+        legacy_extract_image_urls.call(markdown, excluded),
+      )
+    end
+
+    it "matches the Ruby reference across 1,000 randomized inputs" do
+      rng = Random.new(424_244)
+      s3_prefix = "https://my-bucket.s3.amazonaws.com"
+      urls = [
+        "https://example.com/img1.png",
+        "https://example.com/img2.gif",
+        "#{s3_prefix}/uploads/stored.png",
+        "/relative/path.jpg",
+        "",
+      ]
+
+      1_000.times do |i|
+        parts = Array.new(rng.rand(1..8)) do
+          u = urls.sample(random: rng)
+          case rng.rand(5)
+          when 0
+            "![alt #{rng.rand(10)}](#{u})"
+          when 1
+            "<img alt=\"x\" src=\"#{u}\">"
+          when 2
+            "<img data-src=foo src='#{u}' width='100'>"
+          when 3
+            "![unclosed](#{u}"
+          else
+            "<img malformed src=#{u}> plain text"
+          end
+        end
+        doc = parts.join("\n")
+
+        actual = described_class.extract_markdown_and_html_image_urls(doc, s3_prefix)
+        expected = legacy_extract_image_urls.call(doc, s3_prefix)
+        expect(actual).to eq(expected), "iteration #{i}: doc=#{doc.inspect}"
+      end
+    end
+  end
+
+  describe ".clean_tag_list" do
+    let(:legacy_clean_tag_list) do
+      lambda do |string|
+        string = string.to_s
+        next [] if string.blank?
+
+        string.downcase.split(",").map do |t|
+          t.strip.delete(" ").gsub(/[^[:alnum:]]/i, "")
+        end
+      end
+    end
+
+    it "cleans ASCII and supported Unicode tag lists and returns nil for out-of-domain codepoints" do
+      %w[
+        ruby,rails,webdev
+        Optimización,Καλημέρα,Français
+      ].each do |input|
+        expect(described_class.clean_tag_list(input)).to eq(legacy_clean_tag_list.call(input))
+      end
+
+      expect(described_class.clean_tag_list("")).to eq([])
+      expect(described_class.clean_tag_list("   \t\n ")).to eq([])
+      expect(described_class.clean_tag_list(",,,")).to eq([])
+      expect(described_class.clean_tag_list("tag², other")).to be_nil
+      expect(described_class.clean_tag_list("İstanbul")).to be_nil
+    end
+
+    it "matches the Ruby reference across 1,000 randomized tag list strings" do
+      rng = Random.new(424_245)
+      tokens = [
+        "Ruby", "w o r d", "a-pp-le", "w0rd", "app|3", "&!tes4@#$%^&*",
+        "Optimización", "Καλημέρα", "Français", "", "   ", "tag²", "🚀rust"
+      ]
+
+      1_000.times do |i|
+        input = Array.new(rng.rand(0..6)) { tokens.sample(random: rng) }.join(",")
+        input += "," * rng.rand(0..2)
+
+        actual = described_class.clean_tag_list(input)
+        expected = legacy_clean_tag_list.call(input)
+        if actual.nil?
+          # Verify out-of-domain fallback produces the exact reference result
+          expect(ActsAsTaggableOn::TagParser.new(input).__send__(:clean, input)).to eq(expected)
+        else
+          expect(actual).to eq(expected), "iteration #{i}: input=#{input.inspect}"
+        end
+      end
+    end
+  end
+
+  describe ".match_first_flare_tag" do
+    let(:canonical_flare_tags) do
+      %w[discuss help explainlikeimfive watercooler]
+    end
+
+    let(:legacy_match_first_flare_tag) do
+      lambda do |cached_tag_list, allowed_tags = nil|
+        flare_tags = (allowed_tags || canonical_flare_tags).to_set
+        tags = cached_tag_list.to_s.split(", ")
+        flare_tags.intersection(tags).first
+      end
+    end
+
+    it "matches the first flare tag in cached_tag_list order and returns false when none match" do
+      expect(described_class.match_first_flare_tag("ruby, discuss, watercooler", nil)).to eq("discuss")
+      expect(described_class.match_first_flare_tag("watercooler, discuss", nil)).to eq("watercooler")
+      expect(described_class.match_first_flare_tag("ruby, rails, webdev", nil)).to be(false)
+      expect(described_class.match_first_flare_tag("", nil)).to be(false)
+      expect(described_class.match_first_flare_tag(nil, nil)).to be(false)
+      expect(described_class.match_first_flare_tag("custom, discuss", %w[custom])).to eq("custom")
+    end
+
+    it "returns nil for out-of-domain inputs so callers fall back cleanly" do
+      subclass_str = Class.new(String).new("ruby, discuss")
+      expect(described_class.match_first_flare_tag(subclass_str, nil)).to be_nil
+      expect(described_class.match_first_flare_tag(123, nil)).to be_nil
+      expect(described_class.match_first_flare_tag("ruby, discuss", [123])).to be_nil
+    end
+
+    it "matches the Ruby reference across 1,000 randomized cached_tag_list strings" do
+      rng = Random.new(424_242)
+      pool = %w[ruby rails javascript webdev discuss help explainlikeimfive watercooler ai rust go] + ["", " "]
+
+      1_000.times do |i|
+        raw = Array.new(rng.rand(0..6)) { pool.sample(random: rng) }.join(", ")
+        raw += ", " * rng.rand(0..2)
+        allowed = rng.rand(2).zero? ? nil : pool.sample(rng.rand(0..5), random: rng).reject(&:empty?)
+
+        actual = described_class.match_first_flare_tag(raw, allowed)
+        expected = legacy_match_first_flare_tag.call(raw, allowed)
+        expect(actual).to eq(expected || false), "iteration #{i}: raw=#{raw.inspect} allowed=#{allowed.inspect}"
+      end
+    end
+  end
+
+  describe ".match_articles_flare_tags" do
+    let(:canonical_flare_set) do
+      %w[discuss help explainlikeimfive watercooler].to_set
+    end
+
+    let(:legacy_match_articles_flare_tags) do
+      lambda do |pairs|
+        result = Hash.new { |hash, key| hash[key] = [] }
+        pairs.each do |article_id, cached_tag_list|
+          next if cached_tag_list.nil? || cached_tag_list.strip.empty?
+
+          tags = cached_tag_list.split(", ")
+          flare_tag = canonical_flare_set.intersection(tags).first
+          next if flare_tag.blank?
+
+          result[flare_tag] << article_id
+        end
+        result
+      end
+    end
+
+    it "groups article IDs by their first matched flare tag in first-seen tag order" do
+      pairs = [
+        [10, "ruby, watercooler, discuss"],
+        [20, "rails, discuss"],
+        [30, "javascript, webdev"],
+        [40, "help, watercooler"],
+        [50, "discuss, help"],
+        [60, nil],
+        [70, "   "],
+      ]
+
+      expect(described_class.match_articles_flare_tags(pairs)).to eq(
+        "watercooler" => [10],
+        "discuss" => [20, 50],
+        "help" => [40],
+      )
+      expect(described_class.match_articles_flare_tags(pairs)).to eq(
+        legacy_match_articles_flare_tags.call(pairs),
+      )
+    end
+
+    it "returns nil for out-of-domain pair arrays so Homepage::FetchTagFlares falls back cleanly" do
+      expect(described_class.match_articles_flare_tags(nil)).to be_nil
+      expect(described_class.match_articles_flare_tags(["not_a_pair"])).to be_nil
+      expect(described_class.match_articles_flare_tags([[1, 123]])).to be_nil
+    end
+
+    it "matches the Ruby reference across 1,000 randomized article batches" do
+      rng = Random.new(424_242)
+      pool = %w[ruby rails webdev discuss help explainlikeimfive watercooler beginners career]
+
+      1_000.times do |i|
+        pairs = Array.new(rng.rand(0..25)) do |idx|
+          tag_list = if rng.rand(6).zero?
+                       [nil, "", "   "].sample(random: rng)
+                     else
+                       Array.new(rng.rand(1..5)) { pool.sample(random: rng) }.join(", ")
+                     end
+          [idx + 1, tag_list]
+        end
+
+        actual = described_class.match_articles_flare_tags(pairs)
+        expected = legacy_match_articles_flare_tags.call(pairs)
+        expect(actual).to eq(expected), "iteration #{i}: pairs=#{pairs.inspect}"
+      end
+    end
+  end
+
+  describe ".build_relevancy_lever_sql and .build_variant_relevancy_score_sql" do
+    let(:lever_struct) do
+      Struct.new(
+        :key,
+        :user_required,
+        :select_fragment,
+        :joins_fragments,
+        :group_by_fragment,
+        :cases,
+        :fallback,
+        :query_parameters,
+        keyword_init: true,
+      )
+    end
+
+    let(:legacy_build_lever_sql) do
+      lambda do |select_fragment, cases, fallback|
+        lines = ["(CASE #{select_fragment}"]
+        cases.each do |value, factor|
+          lines << "WHEN #{value.to_i} THEN #{factor.to_f}"
+        end
+        lines << "ELSE #{fallback.to_f} END)"
+        lines.join("\n")
+      end
+    end
+
+    let(:legacy_build_variant_sql) do
+      lambda do |levers, has_user, minimize_ai|
+        parts = []
+        levers.each do |lever|
+          next if lever.user_required && !has_user
+
+          parts << legacy_build_lever_sql.call(lever.select_fragment, lever.cases, lever.fallback)
+        end
+        if minimize_ai
+          parts << "(CASE WHEN articles.ai_disclosure_level = 3 THEN -15.0 " \
+                   "WHEN articles.ai_disclosure_level = 5 THEN -30.0 ELSE 0.0 END)"
+        end
+        parts.join(" * \n")
+      end
+    end
+
+    it "formats single-lever and multi-lever relevancy SQL and returns nil for out-of-domain inputs" do
+      sql = described_class.build_relevancy_lever_sql(
+        "COUNT(reactions.id)",
+        [[0, 0.9], [1, 1.0], [5, 1.25]],
+        1.5,
+      )
+      expect(sql).to eq(
+        "(CASE COUNT(reactions.id)\nWHEN 0 THEN 0.9\nWHEN 1 THEN 1.0\nWHEN 5 THEN 1.25\nELSE 1.5 END)",
+      )
+
+      # Placeholder '?' in select_fragment must defer to ActiveRecord::Sanitization
+      expect(described_class.build_relevancy_lever_sql("COUNT(?)", [[0, 1.0]], 1.0)).to be_nil
+      # Scientific-notation float must defer to Ruby
+      expect(described_class.build_relevancy_lever_sql("COUNT(id)", [[0, 1e-6]], 1.0)).to be_nil
+      expect(described_class.build_relevancy_lever_sql("COUNT(id)", [[0, Float::NAN]], 1.0)).to be_nil
+    end
+
+    it "matches the Ruby reference across 1,000 randomized lever configurations" do
+      rng = Random.new(424_242)
+      fragments = [
+        "COUNT(DISTINCT reactions.id)",
+        "articles.public_reactions_count",
+        "DATE_PART('day', :now - articles.published_at)::integer",
+        "COUNT(user_subscriptions.id)",
+      ]
+      factors = [0.0, 0.01, 0.1, 0.25, 0.5, 0.85, 1.0, 1.08, 1.5, 2.0, -15.0, -30.0, 100.25]
+
+      1_000.times do |i|
+        has_user = rng.rand(2).zero?
+        minimize_ai = rng.rand(2).zero?
+        levers = Array.new(rng.rand(1..6)) do |idx|
+          cases = Array.new(rng.rand(0..5)) { [rng.rand(-5..30), factors.sample(random: rng)] }
+          lever_struct.new(
+            key: :"lever_#{idx}",
+            user_required: rng.rand(3).zero?,
+            select_fragment: fragments.sample(random: rng),
+            joins_fragments: [],
+            group_by_fragment: nil,
+            cases: cases,
+            fallback: factors.sample(random: rng),
+            query_parameters: {},
+          )
+        end
+
+        actual = described_class.build_variant_relevancy_score_sql(levers, has_user, minimize_ai)
+        expected = legacy_build_variant_sql.call(levers, has_user, minimize_ai)
+        expect(actual).to eq(expected), "iteration #{i}: actual=#{actual.inspect} expected=#{expected.inspect}"
+      end
+    end
+  end
+
+  describe "Tier 3 Billboard & Geolocation Rust Kernels" do
+    let(:legacy_classify_browser_context) do
+      lambda do |ua|
+        case ua
+        when /DEV-Native-ios|DEV-Native-android|ForemWebView/
+          :mobile_in_app
+        when /Mobile|iPhone|Android/
+          :mobile_web
+        when /Windows|Macintosh|Mac OS X|Linux/
+          :desktop
+        else
+          :unknown
+        end
+      end
+    end
+
+    let(:legacy_extract_viewer_country) do
+      lambda do |geo|
+        country = geo.to_s.split(Geolocation::ISO3166_SEPARATOR).first
+        country if country&.match?(/\A[A-Z]{2}\z/)
+      end
+    end
+
+    it "matches browser_context_ads classification across 1,000 randomized User-Agent strings" do
+      rng = Random.new(20_261_108)
+      tokens = [
+        "DEV-Native-ios", "DEV-Native-android", "ForemWebView",
+        "Mobile", "iPhone", "Android",
+        "Windows", "Macintosh", "Mac OS X", "Linux",
+        "Mozilla/5.0", "AppleWebKit/537.36", "Chrome/125.0", "Safari/537.36", "curl/8.4.0", ""
+      ]
+
+      1_000.times do |i|
+        ua = Array.new(rng.rand(0..5)) { tokens.sample(random: rng) }.join(" ")
+        expected = legacy_classify_browser_context.call(ua)
+        actual = described_class.classify_billboard_browser_context(ua)
+        expect(actual).to eq(expected), "iteration #{i}: ua=#{ua.inspect}"
+      end
+
+      expect(described_class.classify_billboard_browser_context(nil)).to be_nil
+      expect(described_class.classify_billboard_browser_context(123)).to be_nil
+    end
+
+    it "matches Geolocation.legacy_code_covered_by? and viewer_country across 1,000 randomized inputs" do
+      rng = Random.new(20_261_109)
+      code_pool = [
+        "US", "US-CA", "US-NY", "CA", "CA-ON", "CA-QC", "USA", "U",
+        " us-ca ", " ca ", "", "   ", "us-ny", "-US", "US-", "US\n", nil
+      ]
+      entry_pool = ["US", "US-CA", "CA", "CA-ON", " us ", " ca-qc ", "U", "", "  ", nil]
+
+      1_000.times do |i|
+        code = code_pool.sample(random: rng)
+        geo_codes = Array.new(rng.rand(0..5)) { entry_pool.sample(random: rng) }
+
+        expected_cov = Geolocation.__send__(:legacy_code_covered_by?, code, geo_codes)
+        actual_cov = described_class.geolocation_code_covered_by?(code, geo_codes)
+        expect(actual_cov).to eq(expected_cov), "iteration #{i}: code=#{code.inspect} geos=#{geo_codes.inspect}"
+        expect(Geolocation.code_covered_by?(code, geo_codes)).to eq(expected_cov)
+
+        expected_country = legacy_extract_viewer_country.call(code)
+        raw_country = described_class.extract_viewer_country(code)
+        actual_country = raw_country == false ? nil : raw_country
+        expect(actual_country).to eq(expected_country), "iteration #{i}: code=#{code.inspect}"
+      end
+    end
+
+    it "matches tag clause, role filter, weighted random, and new_only SQL builders across 1,000 inputs",
+       :aggregate_failures do
+      rng = Random.new(20_261_110)
+      tag_pool = %w[ruby rails rust javascript webdev discuss ai o'brien]
+      role_pool = %w[admin super_admin trusted tag_moderator base_subscriber]
+      base_sql = 'SELECT "display_ads".* FROM "display_ads" WHERE "display_ads"."approved" = TRUE'
+
+      1_000.times do |i|
+        tags = tag_pool.sample(rng.rand(1..6), random: rng)
+        inc_untagged = rng.rand(2).zero?
+        opt = rng.rand(2).zero?
+        tag_sql = described_class.build_billboard_tag_clause_sql(tags, inc_untagged, opt)
+        expect(tag_sql).to be_a(String)
+        if opt
+          expect(tag_sql).to include("tags_array && ARRAY[")
+        else
+          expect(tag_sql).to include("cached_tag_list ~ '[[:<:]]")
+        end
+        expect(tag_sql.include?('"display_ads"."cached_tag_list" = \'\'')).to eq(inc_untagged), "iteration #{i}"
+
+        roles = role_pool.sample(rng.rand(0..4), random: rng)
+        role_sql = described_class.build_billboard_role_filter_sql(roles)
+        if roles.empty?
+          expect(role_sql).to eq("target_role_names IS NULL OR cardinality(target_role_names) = 0")
+        else
+          expect(role_sql).to include("target_role_names && ARRAY[")
+          expect(role_sql).to include("NOT exclude_role_names && ARRAY[")
+        end
+
+        aid = rng.rand(2).zero? ? nil : rng.rand(1..10_000)
+        low_imp = rng.rand(2).zero? ? nil : rng.rand(100..5_000)
+        rval = rng.rand.round(6)
+        weighted_sql = described_class.build_billboard_weighted_random_sql(base_sql, aid, low_imp, rval)
+        expect(weighted_sql).to include("WITH base AS (#{base_sql})")
+        expect(weighted_sql).to include("WHERE running_weight >= #{rval} * total_weight")
+
+        new_only_sql = described_class.build_billboard_new_only_sql(base_sql, 1000, rng.rand(1..15))
+        expect(new_only_sql).to include("WHERE impressions_count < 1000 ORDER BY RANDOM() LIMIT 1")
+      end
+    end
+
+    it "produces identical results between Billboards::FilteredAdsQuery native call and legacy_call" do
+      bb_untagged = create(:billboard, placement_area: "feed_first", approved: true, published: true)
+      bb_tagged = create(:billboard, placement_area: "feed_first", approved: true, published: true, tag_list: "ruby")
+      bb_desktop = create(
+        :billboard,
+        placement_area: "feed_first",
+        approved: true,
+        published: true,
+        browser_context: :desktop,
+      )
+
+      scenarios = [
+        { area: "feed_first", user_signed_in: false, fully_cached: true },
+        {
+          area: "feed_first",
+          user_signed_in: true,
+          user_id: 42,
+          user_tags: %w[ruby rails],
+          role_names: %w[trusted],
+          user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+          cookies_allowed: true
+        },
+        {
+          area: "feed_first",
+          user_signed_in: false,
+          article_id: 99,
+          article_tags: %w[ruby],
+          user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile"
+        },
+      ]
+
+      scenarios.each do |opts|
+        native_ids = Billboards::FilteredAdsQuery.new(**opts).call.ids
+        legacy_ids = Billboards::FilteredAdsQuery.new(**opts).__send__(:legacy_call).ids
+        expect(native_ids).to eq(legacy_ids)
+      end
+
+      expect([bb_untagged.id, bb_tagged.id, bb_desktop.id]).not_to be_empty
+    end
+  end
+
+  describe "syntax highlighting and Rouge registry replacement" do
+    it "exposes all 228 canonical Rouge tags and human-readable titles", :aggregate_failures do
+      tags = described_class.syntax_supported_language_tags
+      criteria = described_class.syntax_language_criteria
+
+      expect(tags.size).to eq(228)
+      expect(tags).to eq(tags.uniq.sort)
+      expect(criteria.size).to eq(228)
+      expect(criteria.keys).to eq(tags)
+
+      tags.each do |tag|
+        expect(described_class.syntax_lexer_tag(tag)).to eq(tag)
+        expect(described_class.syntax_normalize_language(tag)).to eq(tag)
+        expect(criteria[tag]).to be_a(String).and be_present
+      end
+    end
+
+    it "resolves aliases, CGI options, and guess heuristics across the language registry", :aggregate_failures do
+      alias_expectations = {
+        "js" => "javascript",
+        "ts" => "typescript",
+        "py" => "python",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "c++" => "cpp",
+        "sh" => "shell",
+        "bash" => "shell",
+        "zsh" => "shell",
+        "yml" => "yaml",
+        "md" => "markdown",
+        "golang" => "go",
+        "objc" => "objective_c",
+        "text" => "plaintext",
+        "plain" => "plaintext"
+      }
+
+      alias_expectations.each do |alias_name, canonical|
+        expect(described_class.syntax_lexer_tag(alias_name)).to eq(canonical)
+        expect(described_class.syntax_normalize_language("```#{alias_name}\n")).to eq(canonical)
+      end
+
+      expect(described_class.syntax_lexer_tag("nonexistent_lang")).to be_nil
+      expect(described_class.syntax_normalize_language("nonexistent_lang")).to eq("plaintext")
+      expect(described_class.syntax_normalize_language(nil)).to eq("plaintext")
+
+      expect(described_class.syntax_find_fancy_tag("ruby?start_inline=1", "puts 1")).to eq("ruby")
+      expect(described_class.syntax_find_fancy_tag("?mimetype=text/x-ruby", "puts 1")).to be_nil
+      expect(described_class.syntax_find_fancy_tag("guess?mimetype=application/json", "{}")).to eq("json")
+      expect(described_class.syntax_find_fancy_tag("guess", "#!/usr/bin/env ruby\nputs 1")).to eq("ruby")
+      expect(described_class.syntax_find_fancy_tag("guess", "#!/bin/sh\necho 1")).to eq("shell")
+      expect(described_class.syntax_find_fancy_tag("guess", "<!DOCTYPE html><html></html>")).to eq("html")
+      expect(described_class.syntax_find_fancy_tag("guess", "<?xml version=\"1.0\"?><root/>")).to eq("xml")
+      expect(described_class.syntax_find_fancy_tag("guess", "# vim: set ft=python:")).to eq("python")
+      expect(described_class.syntax_find_fancy_tag("guess", "# -*- mode: elixir -*-")).to eq("elixir")
+    end
+
+    it "matches Ruby File.extname semantics for syntax_language_from_path across 1,000 randomized paths",
+       :aggregate_failures do
+      rng = Random.new(20_261_111)
+      ext_pool = %w[rb py js ts tsx jsx rs go c cpp h java kt swift php sh sql html css scss json yml toml md diff ex]
+      dir_pool = ["", "app/models/", "src/components/", "  /usr/local/src/", "./a/b.c/"]
+      suffix_pool = ["", "///", "  extra_arg", "\t--flag"]
+
+      legacy_extname = lambda do |path|
+        token = path.to_s.strip.split.first.to_s
+        return if token.empty? || token.include?("\0")
+
+        ext = File.extname(token).delete_prefix(".")
+        return if ext.empty?
+
+        described_class.syntax_lexer_tag(ext)
+      end
+
+      1_000.times do |i|
+        dir = dir_pool.sample(random: rng)
+        ext = ext_pool.sample(random: rng)
+        sfx = suffix_pool.sample(random: rng)
+        path = case rng.rand(6)
+               when 0
+                 "#{dir}file_#{i}.#{ext}#{sfx}"
+               when 1
+                 "#{dir}.dotfile_#{ext}"
+               when 2
+                 "#{dir}..#{ext}"
+               when 3
+                 "#{dir}...#{ext}"
+               when 4
+                 "#{dir}no_extension_#{i}"
+               else
+                 "bad\0path.rb"
+               end
+
+        expect(described_class.syntax_language_from_path(path)).to eq(legacy_extname.call(path)),
+                                                                   "mismatch at #{i} for path=#{path.inspect}"
+      end
+    end
+
+    it "highlights code blocks across all 228 languages and 1,000 randomized inputs without unescaped HTML",
+       :aggregate_failures do
+      rng = Random.new(20_261_112)
+      tags = described_class.syntax_supported_language_tags
+      snippets = [
+        "def greet(name = \"<script>&</script>\")\n  @count ||= 42\n  puts :hello\nend",
+        "import React from 'react';\nexport const App = () => <div title=\"a&b\" class={cls} {...props}>{42}</div>;",
+        "import UiList from 'app';\n<template foo={bar}><UiList @x={{1}} @y={2} /></template>",
+        "pub fn main<'a>(x: &'a str) -> Result<u64, String> { println!(\"{}\", x); Ok(0x2a) }",
+        "SELECT u.id, COUNT(*) FROM users u WHERE u.name = 'O''Brien & <co>' -- comment\nGROUP BY u.id;",
+        "--- a/app.rb\n+++ b/app.rb\n@@ -1,2 +1,2 @@\n-old <tag>\n+new & improved",
+        "{\"key\": \"<value>&more\", \"count\": -12.34e5, \"active\": true, \"nil_val\": null}",
+        "all:\n    echo \"hello <world> & $USER\" && echo $ $$ $-\n$ npm install\n# comment",
+        "$ curl -s https://example.com | grep 'foo$' && printf $'\\n' $\"done\" $",
+        "<div class={cls} data-empty={} broken={><span title='<img src=x>'>{x}</span></div>",
+        "{----% raw %----}\n{{ liquid_var }}\n{----% endraw %----}",
+        "日本語 🚀 /* multi\nline */ // single <img src=x onerror=alert(1)>",
+      ]
+
+      1_000.times do |i|
+        code = Array.new(rng.rand(1..3)) { snippets.sample(random: rng) }.join("\n")
+        lang = rng.rand(5).zero? ? nil : tags.sample(random: rng)
+
+        html = described_class.syntax_highlight_html(code, lang)
+        block = described_class.syntax_highlight_code_block(code, lang)
+
+        expect(html).to be_a(String), "nil html at #{i}"
+        expect(html).not_to include("<script>"), "unescaped <script> at #{i} (lang=#{lang})"
+        expect(html).not_to include("<img"), "unescaped <img at #{i} (lang=#{lang})"
+
+        expected_tag = lang || "plaintext"
+        expect(block).to start_with(%(<div class="highlight"><pre class="highlight #{expected_tag}"><code>))
+        expect(block).to end_with("</code></pre></div>")
+
+        if code.include?("{----% raw %----}")
+          unescaped = described_class.unescape_raw_tag_in_codeblocks(block)
+          expect(unescaped).not_to include("----"), "raw tag unescape failed at #{i} for lang=#{lang}"
+        end
+      end
+
+      invalid_utf8 = (+"\xFF\xFE").force_encoding(Encoding::UTF_8)
+      expect(described_class.syntax_highlight_html(invalid_utf8, "ruby")).to be_nil
+      expect(described_class.syntax_highlight_code_block(invalid_utf8, "ruby")).to be_nil
+    end
+
+    it "terminates cleanly on bare shell `$` prompts and single-brace `{...}` markup attributes",
+       :aggregate_failures do
+      shell_prompt = "$ npm install\n$ echo $ && echo $$ $- $\"ok\" $'\\n'\ngrep 'end$' file.txt\n"
+      %w[shell bash sh zsh console make].each do |lang|
+        html = described_class.syntax_highlight_code_block(shell_prompt, lang)
+        expect(html).to include("npm install")
+        expect(html).to include('<span class="nv">$$</span>')
+        expect(html).to include('<span class="nv">$-</span>')
+      end
+
+      single_brace_markup = "<div class={cls} {...props} empty={} unclosed={>\n  <a href={url}>{text}</a>\n</div>\n"
+      %w[html xml erb liquid vue svelte handlebars].each do |lang|
+        html = described_class.syntax_highlight_code_block(single_brace_markup, lang)
+        expect(html).to include('<span class="na">class</span>')
+        expect(html).to include('<span class="p">{</span>')
+        expect(html).to include('<span class="p">}</span>')
+      end
+
+      ember_markup = "<template foo={cls} {...attrs}>\n#{single_brace_markup}</template>\n"
+      %w[gjs gts].each do |lang|
+        html = described_class.syntax_highlight_code_block(ember_markup, lang)
+        expect(html).to include('<span class="k">template</span>')
+        expect(html).to include('<span class="na">foo</span>')
+        expect(html).to include('<span class="na">class</span>')
+        expect(html).to include('<span class="p">{</span>')
+      end
+    end
+  end
+
+  describe "social image generation pipeline (Images::GenerateSocialImageMagickally)" do
+    before { Images::GenerateSocialImageMagickally }
+
+    let(:bold_font) { Images::BOLD_FONT_PATH }
+    let(:medium_font) { Images::MEDIUM_FONT_PATH }
+    let(:logo_path) { Rails.root.join("spec/fixtures/files/podcast.png").to_s }
+    let(:avatar_path) { Rails.root.join("spec/fixtures/files/800x600.png").to_s }
+    let(:mask_path) { Images::ROUNDED_MASK_PATH }
+
+    it "decodes PNG, JPEG, GIF, and cached mask assets and rejects corrupt bytes", :aggregate_failures do
+      logo = described_class.social_image_open(logo_path)
+      expect(logo).to be_a(ForemNative::SocialCanvas)
+      expect(logo.width).to be > 0
+      expect(logo.height).to be > 0
+      expect(logo.destroyed?).to be(false)
+
+      mask1 = described_class.social_image_open(mask_path)
+      mask2 = described_class.social_image_open(mask_path)
+      expect([mask1.width, mask1.height]).to eq([mask2.width, mask2.height])
+      mask1.destroy!
+      expect(mask1.destroyed?).to be(true)
+      expect(mask2.destroyed?).to be(false)
+      expect { mask1.to_png }.to raise_error(RuntimeError, /destroyed/)
+
+      expect { described_class.social_image_decode("not-an-image") }
+        .to raise_error(ArgumentError, /invalid image/)
+    ensure
+      logo&.destroy!
+      mask2&.destroy!
+    end
+
+    it "renders label and caption text with word-wrapping and empty-string handling", :aggregate_failures do
+      label = described_class.social_image_render_text("label", "Jane Doe", bold_font, 28, "black")
+      expect(label.width).to be_between(120, 145)
+      expect(label.height).to be_between(35, 45)
+
+      blank = described_class.social_image_render_text("label", "\u00A0", bold_font, 28, "black")
+      expect(blank.width).to be >= 1
+      expect(blank.height).to be >= 1
+
+      caption = described_class.social_image_render_text(
+        "caption",
+        "Rust native social card generation eliminates ImageMagick CLI process spawns in Sidekiq.",
+        bold_font,
+        42,
+        "#000000",
+        width: 806,
+      )
+      expect(caption.width).to eq(806)
+      expect(caption.height).to be > 80
+    ensure
+      label&.destroy!
+      blank&.destroy!
+      caption&.destroy!
+    end
+
+    it "renders complete 1200x627 article and profile social cards end-to-end and encodes 8-bit RGB PNGs",
+       :aggregate_failures do
+      blobs = [
+        [20, 30, 120, 80, "#12004a"],
+        [180, 90, 140, 100, "#ff4545"],
+        [310, 150, 110, 75, "#6aa9ff"],
+      ]
+      bg = described_class.social_image_draw_background("#3333ff", blobs)
+      expect([bg.width, bg.height]).to eq([1200, 627])
+
+      described_class.social_image_draw_window(bg)
+      logo = described_class.social_image_open(logo_path)
+      avatar = described_class.social_image_open(avatar_path)
+      mask = described_class.social_image_open(mask_path)
+      quote = described_class.social_image_render_text(
+        "caption", "Fast, deterministic social card rendering in Rust.", bold_font, 48, "black", width: 806
+      )
+      name = described_class.social_image_render_text("label", "Jane Doe", bold_font, 28, "black")
+      meta = described_class.social_image_render_text("label", "Nov 9  \u00B7  4 min read", medium_font, 22, "#525252")
+
+      described_class.social_image_add_logo(bg, logo)
+      described_class.social_image_add_quote(bg, quote, bold_font, "#0033ff")
+      # Verify the opening quote mark renders inside the window body (y = 149..185),
+      # never overlapping the title bar (y <= 126).
+      title_bar_accent_pixels = (80..126).sum do |y|
+        (125..200).count do |x|
+          r, g, b, = bg.pixel_rgba8(x, y)
+          b > 200 && r < 50 && g < 80
+        end
+      end
+      body_quote_mark_pixels = (145..190).sum do |y|
+        (125..200).count do |x|
+          r, g, b, = bg.pixel_rgba8(x, y)
+          b > 200 && r < 50 && g < 80
+        end
+      end
+      expect(title_bar_accent_pixels).to eq(0)
+      expect(body_quote_mark_pixels).to be > 1_000
+      described_class.social_image_add_profile_image(bg, avatar, mask)
+      described_class.social_image_add_byline(bg, name, meta)
+
+      png_bytes = bg.to_png
+      expect(png_bytes.byteslice(0, 8)).to eq("\x89PNG\r\n\x1A\n".b)
+      decoded = described_class.social_image_decode(png_bytes)
+      expect([decoded.width, decoded.height]).to eq([1200, 627])
+
+      profile_bg = described_class.social_image_draw_background("#0f766e", blobs)
+      described_class.social_image_draw_profile_window(profile_bg, "#0f766e")
+      handle = described_class.social_image_render_text("label", "@janedoe", medium_font, 22, "#525252")
+      follow = described_class.social_image_render_text("label", "Follow", bold_font, 21, "white")
+      bio = described_class.social_image_render_text(
+        "caption", "Distributed systems & Rust.", medium_font, 30, "black", width: 878
+      )
+      described_class.social_image_add_logo(profile_bg, logo)
+      described_class.social_image_add_profile_header(profile_bg, name, handle, follow)
+      described_class.social_image_add_profile_bio(profile_bg, bio)
+      described_class.social_image_add_profile_card_avatar(profile_bg, avatar, mask)
+      described_class.social_image_add_profile_meta(profile_bg, meta)
+
+      Tempfile.create(["social_card", ".png"]) do |tmp|
+        profile_bg.write(tmp.path)
+        expect(File.size(tmp.path)).to be > 10_000
+      end
+    ensure
+      [bg, decoded, profile_bg, logo, avatar, mask, quote, name, meta, handle, follow, bio].each do |img|
+        img&.destroy!
+      end
+    end
+  end
+
+  describe ".render_comment_tree" do
+    let(:view) do
+      controller = ArticlesController.new
+      controller.request = ActionDispatch::TestRequest.create
+      controller.response = ActionDispatch::TestResponse.new
+      ctx = controller.view_context
+      ctx.define_singleton_method(:user_signed_in?) { false }
+      ctx
+    end
+
+    let(:organization) { create(:organization, name: "Forem & <Org>") }
+    let(:author_a) { create(:user, name: "Alice \"OP\" & Co") }
+    let(:author_b) { create(:user, name: "Bob <Dev> O'Connor") }
+    let(:article) { create(:article, user: author_a, organization: organization, tags: "ruby, rust") }
+
+    before do
+      allow(InlineSvg::IdGenerator::Randomness).to receive(:call).and_return("fixed")
+
+      author_a.setting.update_columns(brand_color1: "#234567", display_email_on_profile: true)
+      Profile.find_or_create_by!(user: author_a).update_columns(
+        summary: "Building native extensions & tools " * 8,
+        location: "New York, NY",
+      )
+      author_a.reload
+
+      author_b.setting.update_columns(brand_color1: "", display_email_on_profile: false)
+      Profile.find_or_create_by!(user: author_b).update_columns(
+        summary: "Short bio <script>",
+        location: "",
+      )
+      create(:organization_membership, user: author_b, organization: organization, type_of_user: "member")
+      author_b.add_role(:base_subscriber)
+      author_b.reload
+    end
+
+    it "matches CommentsHelper#legacy_nested_comments across 1,000 randomized comment trees" do
+      pool = [
+        create(
+          :comment,
+          user: author_a,
+          commentable: article,
+          body_markdown: "Root A with [link](https://example.com) & code",
+          score: 25,
+          public_reactions_count: 4,
+          ai_disclosure_level: :some_ai,
+        ),
+        create(
+          :comment,
+          user: author_b,
+          commentable: article,
+          body_markdown: "Comment B edited",
+          score: 3,
+          public_reactions_count: 1,
+          edited_at: 2.hours.ago,
+          favorited_by_user_id: author_a.id,
+          ai_disclosure_level: :fully_autonomous,
+        ),
+        create(
+          :comment,
+          user: author_b,
+          commentable: article,
+          body_markdown: "Low quality comment",
+          score: -120,
+          public_reactions_count: 0,
+          created_at: 2.years.ago,
+        ),
+        create(
+          :comment,
+          user: author_a,
+          commentable: article,
+          body_markdown: "Hidden comment",
+          hidden_by_commentable_user: true,
+          score: 0,
+        ),
+        create(
+          :comment,
+          user: author_b,
+          commentable: article,
+          body_markdown: "Deleted comment",
+          deleted: true,
+        ),
+        create(
+          :comment,
+          user: author_b,
+          commentable: article,
+          body_markdown: "Super low quality <a href='http://spam.test'>spam</a>",
+          score: -100,
+        ),
+      ]
+
+      rng = Random.new(202_611)
+      ancestry_for = lambda do |ancestors|
+        ancestors.empty? ? nil : ancestors.map(&:id).join("/")
+      end
+
+      1_000.times do |iter|
+        chosen = pool.sample(rng.rand(1..5), random: rng)
+        tree = {}
+        # Build a random tree structure and sync each comment's in-memory `ancestry`
+        cursor_hashes = [[tree, []]]
+        chosen.each do |comment|
+          parent_map, ancestors = cursor_hashes.sample(random: rng)
+          comment.ancestry = ancestry_for.call(ancestors)
+          child_map = {}
+          parent_map[comment] = child_map
+          cursor_hashes << [child_map, ancestors + [comment]] if ancestors.length < 4
+        end
+
+        is_admin = rng.rand(2).zero?
+        is_view_root = rng.rand(2).zero?
+        discussion_lock = rng.rand(2).zero?
+        start_idx = [nil, 0, 5, 7].sample(random: rng)
+        start_bb = rng.rand(2).zero?
+
+        view.instance_variable_set(:@article, article)
+        view.instance_variable_set(:@discussion_lock, discussion_lock)
+        view.instance_variable_set(:@root_comment, nil)
+
+        view.instance_variable_set(:@current_comment_index, start_idx)
+        view.instance_variable_set(:@shown_billboard, start_bb)
+        native_html = view.__send__(
+          :native_nested_comments,
+          tree: tree,
+          commentable: article,
+          is_view_root: is_view_root,
+          is_admin: is_admin,
+        )
+        native_idx = view.instance_variable_get(:@current_comment_index)
+        native_bb = view.instance_variable_get(:@shown_billboard)
+
+        view.instance_variable_set(:@current_comment_index, start_idx)
+        view.instance_variable_set(:@shown_billboard, start_bb)
+        legacy_html = view.__send__(
+          :legacy_nested_comments,
+          tree: tree,
+          commentable: article,
+          is_view_root: is_view_root,
+          is_admin: is_admin,
+        )
+        legacy_idx = view.instance_variable_get(:@current_comment_index)
+        legacy_bb = view.instance_variable_get(:@shown_billboard)
+
+        expect(native_html).not_to be_nil, "iteration #{iter} returned nil"
+        expect(native_html).to eq(legacy_html), "iteration #{iter} HTML mismatch"
+        expect(native_idx).to eq(legacy_idx), "iteration #{iter} @current_comment_index mismatch"
+        expect(native_bb).to eq(legacy_bb), "iteration #{iter} @shown_billboard mismatch"
+      end
+    end
+
+    it "returns nil for malformed flat buffers so Ruby falls back safely" do
+      static_ctx = view.__send__(:comment_tree_static_context)
+      expect(described_class.render_comment_tree(static_ctx, [], [], [], 0)).to be_nil
+    end
+  end
+
+  describe ".render_tag_link" do
+    let(:view) do
+      controller = StoriesController.new
+      controller.request = ActionDispatch::TestRequest.create
+      controller.response = ActionDispatch::TestResponse.new
+      controller.view_context
+    end
+
+    it "matches ApplicationHelper#legacy_render_tag_link byte-for-byte across 1,000 randomized inputs" do
+      rng = Random.new(202_611_11)
+      alphabet = (
+        ("a".."z").to_a + ("0".."9").to_a +
+        ["-", "_", ".", "~", "!", "$", "&", "'", "(", ")", "*", "+", ",", ";", "=", ":", "@",
+         " ", "\"", "<", ">", "#", "?", "%", "é", "日", "🚀"]
+      ).freeze
+      hex_digits = "0123456789abcdef"
+
+      1_000.times do |iter|
+        len = rng.rand(1..18)
+        raw_route = Array.new(len) { alphabet.sample(random: rng) }.join
+        raw_label = rng.rand(3).zero? ? "#{raw_route} <Tag & 'Label'>" : raw_route
+        bg_hex = "##{Array.new(6) { hex_digits[rng.rand(16)] }.join}"
+        bg_hex = bg_hex.upcase if rng.rand(4).zero?
+        filled = rng.rand(2).zero?
+        monochrome = rng.rand(2).zero?
+        classes = ["", "mr-1", "custom-tag & \"quoted\""].sample(random: rng)
+        path_suffix = [nil, "", "/edit", "?sort=top&dir='asc'"].sample(random: rng)
+
+        tag_obj = Tag.new(name: raw_route, bg_color_hex: bg_hex, text_color_hex: "#ffffff")
+        allow(tag_obj).to receive(:accessible_name).and_return(raw_label) if raw_label != raw_route
+
+        native_html = view.__send__(
+          :native_render_tag_link,
+          tag_obj,
+          filled: filled,
+          monochrome: monochrome,
+          classes: classes,
+          path_suffix: path_suffix,
+        )
+        legacy_html = view.__send__(
+          :legacy_render_tag_link,
+          tag_obj,
+          filled: filled,
+          monochrome: monochrome,
+          classes: classes,
+          path_suffix: path_suffix,
+        )
+
+        expect(native_html).not_to be_nil, "iteration #{iter} returned nil for route=#{raw_route.inspect}"
+        expect(native_html).to eq(legacy_html), "iteration #{iter} mismatch for route=#{raw_route.inspect}"
+      end
+    end
+
+    it "declines SafeBuffer, empty/slash routes, 3-digit hexes, and sub-URI script_name cleanly" do
+      expect(described_class.render_tag_link("ruby".html_safe, "ruby", "#3b49df")).to be_nil
+      expect(described_class.render_tag_link("ruby", "", "#3b49df")).to be_nil
+      expect(described_class.render_tag_link("ruby", "a/b", "#3b49df")).to be_nil
+      expect(described_class.render_tag_link("ruby", "ruby", "#fff")).to be_nil
+
+      tag = create(:tag, name: "rustlang", bg_color_hex: "#dea584", text_color_hex: "#000000")
+      sub_controller = StoriesController.new
+      sub_controller.request = ActionDispatch::TestRequest.create
+      sub_controller.response = ActionDispatch::TestResponse.new
+      sub_controller.default_url_options = { script_name: "/subpath" }
+      sub_view = sub_controller.view_context
+      expect(sub_view.__send__(:native_render_tag_link, tag)).to be_nil
+      expect(sub_view.render_tag_link(tag)).to eq(sub_view.__send__(:legacy_render_tag_link, tag))
+      expect(sub_view.render_tag_link(tag)).to include('href="/subpath/t/rustlang"')
+    end
+  end
+
+  describe ".render_story_cards" do
+    let(:view) do
+      controller = StoriesController.new
+      controller.request = ActionDispatch::TestRequest.create
+      controller.response = ActionDispatch::TestResponse.new
+      ctx = controller.view_context
+      ctx.define_singleton_method(:user_signed_in?) { false }
+      ctx.define_singleton_method(:feed_style_preference) { "basic" }
+      ctx
+    end
+
+    let(:organization) { create(:organization, name: "Forem & <Org>") }
+    let(:author_a) { create(:user, name: "Alice \"Rust\" & O'Connor") }
+    let(:author_b) { create(:user, name: "Bob <Systems> Dev") }
+    let(:curator) { create(:user, name: "Curator Jane") }
+
+    before do
+      allow(InlineSvg::IdGenerator::Randomness).to receive(:call).and_return("fixed")
+      allow(FeatureFlag).to receive(:enabled?).and_call_original
+      allow(FeatureFlag).to receive(:enabled?).with(:community_favorites).and_return(true)
+      allow(FeatureFlag).to receive(:enabled?).with("subscriber_icon").and_return(true)
+      author_a.add_role(:base_subscriber)
+      author_b.add_role(:admin)
+      unless Tag.exists?(name: "discuss")
+        create(:tag, name: "discuss", bg_color_hex: "#1ad643", text_color_hex: "#ffffff")
+      end
+      create(:tag, name: "rust", bg_color_hex: "#dea584", text_color_hex: "#000000") unless Tag.exists?(name: "rust")
+      create(:tag, name: "ruby", bg_color_hex: "#cc342d", text_color_hex: "#ffffff") unless Tag.exists?(name: "ruby")
+      stub_const("FlareTag::FLARE_TAG_IDS_HASH", Tag.where(name: %w[discuss]).pluck(:name, :id).to_h.freeze)
+      RequestStore.store.clear
+    end
+
+    it "matches StoryCardHelper#legacy_render_story_cards byte-for-byte across 1,000 randomized feeds" do
+      rich_article = create(
+        :article,
+        user: author_a,
+        organization: organization,
+        title: "Rewriting <Hot> Story Cards & \"Tag Pills\" in 'Rust'",
+        tags: "discuss, rust, ruby",
+        main_image: "https://s3.amazonaws.com/bucket/cover-image.png",
+        main_image_height: 420,
+        main_image_background_hex_color: "#223344",
+      )
+      create(:context_note, article: rich_article, body_markdown: "Helpful **community** note & context")
+      create(:reaction, reactable: rich_article, user: author_b, category: "like")
+      create(:reaction, reactable: rich_article, user: curator, category: "unicorn")
+      rich_article.update_columns(
+        public_reactions_count: 2,
+        comments_count: 5,
+        reading_time: 6,
+        favorited_by_user_id: curator.id,
+      )
+      rich_article.reload
+
+      long_status_title = (1..10).map do |n|
+        "Line #{n} <tag> & https://www.example.com/very/long/status/path/#{n}"
+      end.join("\n")
+      status_article = create(:article, user: author_b)
+      status_article.update_columns(
+        type_of: "status",
+        title: long_status_title,
+        body_markdown: nil,
+        processed_html: "<p>Status preview with <img src=\"https://media.dev.to/pic.png\" /> &amp; details</p>",
+        comments_count: 0,
+        reading_time: 0,
+        favorited_by_user_id: author_a.id,
+      )
+      status_article.reload
+
+      embed_video_article = create(
+        :article,
+        user: author_a,
+        title: "YouTube Embed & Stream",
+        tags: "ruby",
+      )
+      embed_video_article.update_columns(
+        video: "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        comments_count: 1,
+        public_reactions_count: 1,
+      )
+      create(:reaction, reactable: embed_video_article, user: author_b, category: "like")
+      embed_video_article.reload
+
+      native_video_article = create(
+        :article,
+        user: author_b,
+        organization: organization,
+        title: "Native Video Upload 'Demo'",
+        tags: "rust",
+      )
+      native_video_article.update_columns(
+        video: "https://dw71fyauz7yz9.cloudfront.net/video-upload/demo.m3u8",
+        video_thumbnail_url: "https://s3.amazonaws.com/bucket/video-thumb.jpg",
+        video_duration_in_seconds: 3725,
+        comments_count: 2,
+        published_at: 2.years.ago,
+        crossposted_at: 1.year.ago,
+      )
+      native_video_article.reload
+      native_video_article.favorited_by_user_id = 999_999_999
+
+      minimal_projection_article = Article
+        .minimal_feed_column_select
+        .find(rich_article.id)
+
+      pool = [
+        rich_article,
+        rich_article.decorate,
+        status_article,
+        embed_video_article,
+        native_video_article.decorate,
+        minimal_projection_article,
+      ]
+
+      discuss_tag_record = Tag.find_by!(name: "discuss")
+      locales = %i[en fr pt]
+      rng = Random.new(202_611_12)
+
+      allow(ApplicationConfig).to receive(:[]).and_call_original
+      allow(ApplicationConfig).to receive(:[]).with("PRIOR_CLOUDFLARE_IMAGES_DOMAIN").and_return("media.dev.to")
+      allow(ApplicationConfig).to receive(:[]).with("CLOUDFLARE_IMAGES_DOMAIN").and_return("media2.dev.to")
+
+      1_000.times do |iter|
+        chosen_locale = locales.sample(random: rng)
+        I18n.with_locale(chosen_locale) do
+          batch = pool.sample(rng.rand(1..5), random: rng)
+
+          signed_in = rng.rand(2).zero?
+          viewer = [author_a, curator, nil].sample(random: rng)
+          signed_in = false if viewer.nil?
+          feed_pref = %w[basic rich].sample(random: rng)
+          curation_view = rng.rand(3).zero?
+          is_home_feed = rng.rand(2).zero?
+          featured = rng.rand(3).zero?
+          pinned = rng.rand(4).zero?
+          org_index = rng.rand(3).zero?
+          tag_ivar = [nil, "discuss", discuss_tag_record].sample(random: rng)
+
+          RequestStore.store[:user_signed_in] = signed_in
+          view.define_singleton_method(:user_signed_in?) { signed_in }
+          view.define_singleton_method(:current_user) { signed_in ? viewer : nil }
+          view.define_singleton_method(:feed_style_preference) { feed_pref }
+          view.instance_variable_set(:@user, signed_in ? viewer : nil)
+          view.instance_variable_set(:@organization_article_index, org_index)
+          view.instance_variable_set(:@tag, tag_ivar)
+
+          opts = {
+            featured: featured,
+            pinned: pinned,
+            curation_view: curation_view,
+            is_home_feed: is_home_feed
+          }
+          opts[:show_organization] = rng.rand(2).zero? if rng.rand(3).zero?
+          if !featured && rng.rand(4).zero?
+            opts[:featured_for] = ->(s) { s.main_image.present? }
+          end
+
+          native_html = view.__send__(:native_render_story_cards, batch, **opts)
+          legacy_html = view.__send__(:legacy_render_story_cards, batch, **opts)
+
+          expect(native_html).not_to be_nil, "iteration #{iter} (locale=#{chosen_locale}) returned nil"
+          expect(native_html).to eq(legacy_html), "iteration #{iter} (locale=#{chosen_locale}) HTML mismatch"
+        end
+      end
+    end
+
+    it "returns nil for malformed flat buffers and falls back cleanly for non-Article doubles" do
+      static_ctx = view.__send__(:story_card_static_context)
+      expect(described_class.render_story_cards(static_ctx, [], [], [], [])).to be_nil
+      expect(view.__send__(:native_render_story_cards, ["not-an-article"])).to be_nil
+    end
+  end
+
+  describe "Pure-Rust Image Manipulation & Avatar Rendering (MiniMagick Replacement)" do
+    let(:fixture_jpg_path) { Rails.root.join("spec/fixtures/files/800x600.jpg").to_s }
+    let(:fixture_png_path) { Rails.root.join("spec/fixtures/files/800x600.png").to_s }
+    let(:fixture_webp_path) { Rails.root.join("spec/fixtures/files/800x600.webp").to_s }
+    let(:fixture_gif_path) { Rails.root.join("spec/fixtures/files/high_frame_count.gif").to_s }
+    let(:fixture_gps_jpg_path) { Rails.root.join("spec/fixtures/files/image_gps_data.jpg").to_s }
+    let(:fixture_svg_path) { Rails.root.join("spec/fixtures/files/300x100.svg").to_s }
+    let(:fixture_gradient_svg_path) { Rails.root.join("spec/fixtures/files/unicorn.svg").to_s }
+    let(:default_svg_font_path) { BaseUploader::DEFAULT_SVG_FONT_PATH }
+
+    # Pure-Ruby 8-bit RGB/RGBA PNG scanline decoder (`Zlib::Inflate` + RFC 2083 filter reconstruction)
+    # used as an independent pixel-level verification oracle in specs without external gems/CLIs.
+    let(:pure_ruby_png_pixels) do
+      lambda do |png_bytes|
+        pos = 8
+        width = height = channels = nil
+        idat = +"".b
+        while pos + 8 <= png_bytes.bytesize
+          len, type = png_bytes.byteslice(pos, 8).unpack("Na4")
+          chunk = png_bytes.byteslice(pos + 8, len)
+          case type
+          when "IHDR"
+            width, height, bit_depth, color_type = chunk.unpack("NNC2")
+            raise "unsupported bit depth #{bit_depth}" unless bit_depth == 8
+
+            channels = color_type == 6 ? 4 : 3
+          when "IDAT"
+            idat << chunk
+          when "IEND"
+            break
+          end
+          pos += 12 + len
+        end
+        raw = Zlib::Inflate.inflate(idat)
+        stride = width * channels
+        prev = Array.new(stride, 0)
+        rows = Array.new(height)
+        offset = 0
+        height.times do |y|
+          filter = raw.getbyte(offset)
+          offset += 1
+          cur = raw.byteslice(offset, stride).bytes
+          offset += stride
+          case filter
+          when 1 # Sub
+            (channels...stride).each { |i| cur[i] = (cur[i] + cur[i - channels]) & 0xFF }
+          when 2 # Up
+            stride.times { |i| cur[i] = (cur[i] + prev[i]) & 0xFF }
+          when 3 # Average
+            stride.times do |i|
+              left = i >= channels ? cur[i - channels] : 0
+              cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+            end
+          when 4 # Paeth
+            stride.times do |i|
+              a = i >= channels ? cur[i - channels] : 0
+              b = prev[i]
+              c = i >= channels ? prev[i - channels] : 0
+              p = a + b - c
+              pa = (p - a).abs
+              pb = (p - b).abs
+              pc = (p - c).abs
+              pr = if pa <= pb && pa <= pc
+                     a
+                   else
+                     (pb <= pc ? b : c)
+                   end
+              cur[i] = (cur[i] + pr) & 0xFF
+            end
+          end
+          rows[y] = cur
+          prev = cur
+        end
+        [width, height, channels, rows]
+      end
+    end
+
+    describe ".render_profile_image_png (Images::ProfileImageGenerator)" do
+      it "renders deterministic 400x400 8-bit RGB PNGs verified by pure-Ruby pixel oracle across 1,000 combinations",
+         :aggregate_failures do
+        rng = Random.new(20_261_111)
+        parse_hex_rgb = ->(hex) { [hex[1..2].to_i(16), hex[3..4].to_i(16), hex[5..6].to_i(16)] }
+
+        1_000.times do |iteration|
+          palette = Images::ProfileImageGenerator::PALETTES.sample(random: rng)
+          traits = {
+            palette: rng.rand(2).zero? ? palette : palette.transform_keys(&:to_s),
+            backdrop: Images::ProfileImageGenerator::BACKDROP_STYLES.sample(random: rng),
+            outfit: Images::ProfileImageGenerator::OUTFIT_STYLES.sample(random: rng),
+            arm: Images::ProfileImageGenerator::ARM_STYLES.sample(random: rng),
+            head: Images::ProfileImageGenerator::HEAD_STYLES.sample(random: rng),
+            topper: Images::ProfileImageGenerator::TOPPER_STYLES.sample(random: rng),
+            eyes: Images::ProfileImageGenerator::EYE_STYLES.sample(random: rng),
+            accessory: Images::ProfileImageGenerator::ACCESSORY_STYLES.sample(random: rng),
+            cheeks: Images::ProfileImageGenerator::CHEEK_STYLES.sample(random: rng),
+            mouth: Images::ProfileImageGenerator::MOUTH_STYLES.sample(random: rng)
+          }
+          traits = traits.transform_keys(&:to_s) if rng.rand(3).zero?
+
+          png = described_class.render_profile_image_png(traits)
+          expect(png.byteslice(0, 8)).to eq("\x89PNG\r\n\x1A\n".b), "iteration #{iteration} invalid PNG magic"
+          # Width=400, Height=400, BitDepth=8, ColorType=2 (RGB), non-blank compressed payload
+          expect(png.byteslice(16, 10).unpack("NNC2")).to eq([400, 400, 8, 2]),
+                                                          "iteration #{iteration} invalid IHDR"
+          expect(png.bytesize).to be > 1_500, "iteration #{iteration} suspiciously blank PNG"
+
+          next unless (iteration % 40).zero?
+
+          expect(described_class.render_profile_image_png(traits)).to eq(png)
+
+          w, h, ch, rows = pure_ruby_png_pixels.call(png)
+          expect([w, h, ch]).to eq([400, 400, 3])
+          bg_rgb = parse_hex_rgb.call(palette[:bg])
+          body_rgb = parse_hex_rgb.call(palette[:body])
+          shirt_rgb = parse_hex_rgb.call(palette[:shirt])
+          pixel_at = ->(x, y) { rows[y][x * ch, 3] }
+
+          # Outer corner (2, 2) sits outside backdrop decorations and matches palette[:bg]
+          expect(pixel_at.call(2, 2)).to eq(bg_rgb), "iteration #{iteration} corner bg mismatch"
+          # Lower chin/bezel (200, 248) sits inside every head style's body fill (`palette[:body]`)
+          expect(pixel_at.call(200, 248)).to eq(body_rgb), "iteration #{iteration} head body color mismatch"
+          # Lower torso (165, 355) renders outfit/body foreground distinct from background
+          expect(pixel_at.call(165, 355)).not_to eq(bg_rgb), "iteration #{iteration} blank torso"
+          expect(body_rgb == bg_rgb && shirt_rgb == bg_rgb).to be(false)
+        end
+      end
+
+      it "validates trait hash inputs and unknown trait variants", :aggregate_failures do
+        expect { described_class.render_profile_image_png(nil) }.to raise_error(ArgumentError)
+        expect { described_class.render_profile_image_png({ palette: nil }) }.to raise_error(ArgumentError)
+
+        invalid_traits = Images::ProfileImageGenerator.__send__(:select_traits, Random.new(1))
+          .merge(mouth: :unknown_mouth)
+        expect { described_class.render_profile_image_png(invalid_traits) }.to raise_error(ArgumentError)
+      end
+    end
+
+    describe ".image_inspect, .image_inspect_file, and .image_frame_count" do
+      it "matches FastImage dimensions and format across real repository fixtures", :aggregate_failures do
+        [
+          [fixture_jpg_path, "jpeg", 1],
+          [fixture_png_path, "png", 1],
+          [fixture_webp_path, "webp", 1],
+          [fixture_svg_path, "svg", 1],
+          [fixture_gps_jpg_path, "jpeg", 1],
+        ].each do |path, expected_format, expected_frames|
+          info = described_class.image_inspect_file(path)
+          expect(info[:format]).to eq(expected_format)
+          expect([info[:width], info[:height]]).to eq(FastImage.size(path))
+          expect(info[:frame_count]).to eq(expected_frames)
+        end
+
+        gif_info = described_class.image_inspect_file(fixture_gif_path)
+        expect(gif_info[:format]).to eq("gif")
+        expect([gif_info[:width], gif_info[:height]]).to eq(FastImage.size(fixture_gif_path))
+        expect(gif_info[:frame_count]).to be > 20
+        expect(described_class.image_frame_count(fixture_gif_path)).to eq(gif_info[:frame_count])
+      end
+
+      it "matches FastImage across 1,000 randomized PNG, GIF, BMP, and SVG headers", :aggregate_failures do
+        rng = Random.new(99_887_766)
+
+        1_000.times do |iteration|
+          w = rng.rand(1..4096)
+          h = rng.rand(1..4096)
+
+          case iteration % 4
+          when 0
+            ihdr = [w, h, 8, 6, 0, 0, 0].pack("NNC5")
+            crc = [Zlib.crc32("IHDR".b + ihdr)].pack("N")
+            bytes = "\x89PNG\r\n\x1A\n".b + [13].pack("N") + "IHDR".b + ihdr + crc +
+              [0].pack("N") + "IEND".b + [Zlib.crc32("IEND".b)].pack("N")
+            expected_fmt = "png"
+            expected_frames = 1
+          when 1
+            frames = rng.rand(1..12)
+            # Minimal GIF89a header + N minimal image descriptors (',' + 9 header bytes + LZW min=2 + 0x00)
+            frame_block = [",".b, [0, 0, 1, 1, 0].pack("v4C"), "\x02\x00".b].join * frames
+            bytes = "GIF89a".b + [w, h, 0x80, 0, 0].pack("vvCCC") + ("\x00" * 6).b + frame_block + ";".b
+            expected_fmt = "gif"
+            expected_frames = frames
+          when 2
+            # Minimal 24-bit BMP header (BITMAPINFOHEADER = 40 bytes)
+            file_header = "BM".b + [54, 0, 0, 54].pack("VvvV")
+            dib_header = [40, w, h, 1, 24, 0, 0, 0, 0, 0, 0].pack("Vl<l<vvVVl<l<VV")
+            bytes = file_header + dib_header
+            expected_fmt = "bmp"
+            expected_frames = 1
+          when 3
+            bytes = %(<svg xmlns="http://www.w3.org/2000/svg" width="#{w}" height="#{h}"></svg>).b
+            expected_fmt = "svg"
+            expected_frames = 1
+          end
+
+          info = described_class.image_inspect(bytes)
+          expect(info[:format]).to eq(expected_fmt), "iteration #{iteration}"
+          expect([info[:width], info[:height]]).to eq([w, h]), "iteration #{iteration}"
+          expect(info[:frame_count]).to eq(expected_frames), "iteration #{iteration}"
+          expect(FastImage.size(StringIO.new(bytes))).to eq([w, h]), "iteration #{iteration} FastImage parity"
+        end
+      end
+
+      it "raises ArgumentError on empty, truncated, or unrecognized binary inputs", :aggregate_failures do
+        ["", "not an image", "\x89PNG\r\n\x1A\n\x00\x00", "\xFF\xD8\xFF", "RIFF\x04\x00\x00\x00WEBP"].each do |bad|
+          expect { described_class.image_inspect(bad.b) }.to raise_error(ArgumentError)
+        end
+      end
+    end
+
+    describe ".image_strip_and_auto_orient" do
+      it "handles all 8 EXIF orientations (lossless strip on 1, pixel orientation + dimension swap on 2..8)",
+         :aggregate_failures do
+        raw_jpg = File.binread(fixture_jpg_path)
+
+        (1..8).each do |orientation|
+          exif_app1 =
+            "\xFF\xE1\x00\x22Exif\x00\x00MM\x00\x2A\x00\x00\x00\x08" \
+            "\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01".b +
+            [orientation].pack("n") + "\x00\x00\x00\x00\x00\x00".b
+          tagged = "\xFF\xD8".b + exif_app1 + raw_jpg.byteslice(2..)
+
+          expect(described_class.image_inspect(tagged)[:exif_orientation]).to eq(orientation)
+
+          stripped = described_class.image_strip_and_auto_orient(tagged)
+          expect(stripped).not_to be_nil
+
+          info = described_class.image_inspect(stripped)
+          expect(info[:exif_orientation]).to eq(1), "orientation #{orientation} not reset"
+          expected_dims = orientation >= 5 ? [600, 800] : [800, 600]
+          expect([info[:width], info[:height]]).to eq(expected_dims), "orientation #{orientation} dims mismatch"
+          expect(EXIFR::JPEG.new(StringIO.new(stripped)).exif?).to be(false)
+        end
+      end
+    end
+
+    describe ".image_resize_to_fill, .image_resize_to_limit, and .image_convert_to_png" do
+      let(:legacy_resize_to_limit_dims) do
+        lambda do |src_w, src_h, max_w, max_h|
+          return [src_w, src_h] if max_w.nil? && max_h.nil?
+
+          scale_w = max_w ? max_w.to_f / src_w : Float::INFINITY
+          scale_h = max_h ? max_h.to_f / src_h : Float::INFINITY
+          scale = [scale_w, scale_h].min
+          return [src_w, src_h] if scale >= 1.0
+
+          [(src_w * scale).round.clamp(1, src_w), (src_h * scale).round.clamp(1, src_h)]
+        end
+      end
+
+      it "matches CarrierWave/MiniMagick dimension math across 1,000 randomized resize operations",
+         :aggregate_failures do
+        rng = Random.new(424_242)
+        gravities = %w[Center North South East West NorthWest NorthEast SouthWest SouthEast]
+
+        # Build a compact pool of distinct synthetic RGB/RGBA PNGs of varied aspect ratios
+        sample_sources = [[48, 32], [32, 48], [64, 64], [90, 30], [25, 75], [120, 80]].map do |sw, sh|
+          svg = %(<svg xmlns="http://www.w3.org/2000/svg" width="#{sw}" height="#{sh}">) +
+            %(<rect width="#{sw}" height="#{sh}" fill="#3b49df"/>) +
+            %(<circle cx="#{sw / 2}" cy="#{sh / 2}" r="#{[sw, sh].min / 3}" fill="#ffffff"/></svg>)
+          [sw, sh, described_class.image_convert_to_png(svg)]
+        end
+
+        1_000.times do |iteration|
+          sw, sh, src_png = sample_sources.sample(random: rng)
+
+          if iteration.even?
+            tw = rng.rand(4..96)
+            th = rng.rand(4..96)
+            gravity = gravities.sample(random: rng)
+            resized_bytes, fmt = described_class.image_resize_to_fill(src_png, tw, th, gravity)
+            info = described_class.image_inspect(resized_bytes)
+            expect([fmt, info[:format], info[:width], info[:height]]).to eq(["png", "png", tw, th]),
+                                                                         "fill iter #{iteration}"
+          else
+            max_w = rng.rand(4).zero? ? nil : rng.rand(8..140)
+            max_h = max_w.nil? || rng.rand(4) != 0 ? rng.rand(8..140) : nil
+            resized_bytes, fmt = described_class.image_resize_to_limit(src_png, max_w, max_h)
+            info = described_class.image_inspect(resized_bytes)
+            expected_w, expected_h = legacy_resize_to_limit_dims.call(sw, sh, max_w, max_h)
+            expect([fmt, info[:format]]).to eq(%w[png png]), "limit fmt iter #{iteration}"
+            expect(info[:width]).to be_within(1).of(expected_w), "limit width iter #{iteration}"
+            expect(info[:height]).to be_within(1).of(expected_h), "limit height iter #{iteration}"
+            expect(info[:width]).to be <= max_w if max_w
+            expect(info[:height]).to be <= max_h if max_h
+          end
+        end
+      end
+
+      it "converts text and gradient SVGs and composites Subforem social images in-process",
+         :aggregate_failures do
+        svg_png = described_class.image_convert_to_png(
+          File.binread(fixture_svg_path),
+          font_path: default_svg_font_path,
+        )
+        expect(described_class.image_inspect(svg_png)).to include(format: "png", width: 300, height: 100)
+
+        gradient_png = described_class.image_convert_to_png(
+          File.binread(fixture_gradient_svg_path),
+          font_path: default_svg_font_path,
+        )
+        expect(described_class.image_inspect(gradient_png)[:format]).to eq("png")
+
+        logo_bytes = File.binread(fixture_png_path)
+        template_bytes = Rails.root.join("app/assets/images/social_template.png").binread
+        social_png = described_class.subforem_social_image_png(
+          logo_bytes,
+          template_bytes,
+          custom_background: true,
+        )
+        expect(described_class.image_inspect(social_png)).to include(format: "png", width: 1000, height: 500)
+      end
+
+      it "handles extreme aspect ratios, <defs>/<symbol>/<use>/<style> SVGs, and multi-threaded GVL execution",
+         :aggregate_failures do
+        # 1. Extreme 4096x1 banner -> 1000x500 without multi-GB intermediate allocation
+        banner_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="1">' \
+                     '<rect width="4096" height="1" fill="#16a34a"/></svg>'
+        banner_png = described_class.image_convert_to_png(banner_svg)
+        filled_png, fmt = described_class.image_resize_to_fill(banner_png, 1000, 500, "Center")
+        expect([fmt, described_class.image_inspect(filled_png)]).to eq(
+          ["png", { format: "png", width: 1000, height: 500, frame_count: 1, exif_orientation: 1 }],
+        )
+
+        # 2. SVG with <style>, <defs>, <symbol>, and <use href> + reject_blank verification
+        symbol_svg = <<~SVG
+          <svg xmlns="http://www.w3.org/2000/svg" width="48" height="24" viewBox="0 0 48 24">
+            <style>.mark { fill: #e11d48; }</style>
+            <defs><symbol id="badge" viewBox="0 0 12 12"><rect width="12" height="12" class="mark"/></symbol></defs>
+            <use href="#badge" x="12" y="0" width="24" height="24"/>
+          </svg>
+        SVG
+        rendered_png = described_class.image_convert_to_png(symbol_svg, reject_blank: true)
+        w, h, ch, rows = pure_ruby_png_pixels.call(rendered_png)
+        expect([w, h, ch]).to eq([48, 24, 4])
+        expect(rows[12][24 * 4, 4]).to eq([0xE1, 0x1D, 0x48, 0xFF])
+
+        empty_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"></svg>'
+        expect { described_class.image_convert_to_png(empty_svg, reject_blank: true) }.to raise_error(ArgumentError)
+
+        # 3. Concurrent Ruby threads executing GVL-released native image operations in parallel
+        jpg_bytes = File.binread(fixture_jpg_path)
+        results = Array.new(8) do |idx|
+          Thread.new do
+            out, out_fmt = described_class.image_resize_to_fill(jpg_bytes, 64 + idx, 64 + idx, "Center")
+            [out_fmt, described_class.image_inspect(out)[:width]]
+          end
+        end.map(&:value)
+        expect(results).to eq((0...8).map { |idx| ["jpeg", 64 + idx] })
+      end
+
+      it "verifies exported symbols on disk before requiring candidate binaries" do
+        Tempfile.create(["stale_forem_native", ".#{ForemNative::Builder.dlext}"]) do |tmp|
+          tmp.binmode
+          tmp.write("ELF_WITHOUT_REQUIRED_SYMBOL")
+          tmp.flush
+
+          expect(ForemNative::Builder.binary_exports_symbol?(tmp.path, described_class::LATEST_NATIVE_SYMBOL))
+            .to be(false)
+          expect(ForemNative::Builder.binary_exports_symbol?(tmp.path, :ELF_WITHOUT_REQUIRED_SYMBOL))
+            .to be(true)
+        end
+      end
+    end
+  end
+end

@@ -1,0 +1,370 @@
+require "rails_helper"
+
+RSpec.describe Articles::EnrichImageAttributes, type: :service do
+  let(:article) { create(:article) }
+
+  def assert_unchanged(article)
+    previous_html = article.processed_html
+    described_class.call(article)
+    expect(article.reload.processed_html).to eq(previous_html)
+  end
+
+  def assert_has_data_animated_attribute(article, count = 1)
+    described_class.call(article)
+
+    parsed_html = Nokogiri::HTML.fragment(article.processed_html)
+    expect(parsed_html.css("img[data-animated]").count).to eq(count)
+  end
+
+  def assert_has_data_width_height_attributes(article, count = 1)
+    described_class.call(article)
+
+    parsed_html = Nokogiri::HTML.fragment(article.processed_html)
+    images_with_width_and_height_set = parsed_html.css("img").select do |img|
+      img[:width].present? && img[:height].present?
+    end
+    expect(images_with_width_and_height_set.count).to eq(count)
+  end
+
+  context "when the body has no images" do
+    it "does not alter the processed HTML" do
+      assert_unchanged(article)
+    end
+
+    it "skips Nokogiri HTML fragment parsing when the body has no images" do
+      target_article = article
+      allow(Nokogiri::HTML).to receive(:fragment).and_call_original
+      described_class.call(target_article)
+      expect(Nokogiri::HTML).not_to have_received(:fragment)
+    end
+  end
+
+  context "when the body has a main image" do
+    it "sets a hardcoded image height for YouTube images" do
+      article.update!(main_image: "https://i.ytimg.com/vi/some_video_id/maxresdefault.jpg")
+      described_class.call(article)
+      expect(article.reload.main_image_height).to eq(500)
+    end
+
+    it "sets image height when settings are limit" do
+      allow(Settings::UserExperience).to receive(:cover_image_fit).and_return("limit")
+      allow(FastImage).to receive(:size).and_return([100, 50])
+      body_markdown = file_fixture("article_published_cover_image.txt").read
+      article.update(body_markdown: body_markdown)
+      described_class.call(article)
+      expect(article.reload.main_image_height).to be 500
+    end
+
+    it "defaults to image height when settings are crop" do
+      allow(Settings::UserExperience).to receive_messages(cover_image_fit: "crop", cover_image_height: 680)
+      allow(FastImage).to receive(:size).and_return([100, 50])
+      body_markdown = file_fixture("article_published_cover_image.txt").read
+      article.update(body_markdown: body_markdown)
+      described_class.call(article)
+      expect(article.reload.main_image_height).to be 680
+    end
+
+    it "falls back to 300 when FastImage times out and cover_image_fit is set to limit" do
+      allow(Settings::UserExperience).to receive_messages(cover_image_fit: "limit", cover_image_height: 2_000)
+      allow(FastImage).to receive(:size).and_return(nil)
+      body_markdown = file_fixture("article_published_cover_image.txt").read
+      article.update(body_markdown: body_markdown)
+      described_class.call(article)
+      expect(article.reload.main_image_height).to be 300
+    end
+  end
+
+  context "when the body renders a liquid tag with images" do
+    it "does not alter the processed HTML using CommentTag" do
+      comment = create(:comment)
+      article.update(body_markdown: "{% comment #{comment.id_code} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using Github::GitHubIssueTag",
+       vcr: { cassette_name: "github_client_issue" } do
+      article.update(body_markdown: "{% github https://github.com/thepracticaldev/dev.to/issues/7434 %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using Github::GithubReadmeTag",
+       vcr: { cassette_name: "github_client_repository" } do
+      article.update(body_markdown: "{% github https://github.com/rust-lang/rust %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using MediumTag", vcr: { cassette_name: "medium" } do
+      url = "https://medium.com/@edisonywh/my-ruby-journey-hooking-things-up-91d757e1c59c"
+      article.update(body_markdown: "{% medium #{url} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using LinkTag" do
+      article.update(body_markdown: "{% link #{article.path} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using OrganizationTag" do
+      organization = create(:organization)
+      article.update(body_markdown: "{% organization #{organization.slug} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using PodcastTag" do
+      podcast_episode = create(:podcast_episode)
+      article.update(body_markdown: "{% podcast #{podcast_episode.path} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using RedditTag", vcr: { cassette_name: "reddit_liquid_tag" } do
+      url = "https://www.reddit.com/r/IAmA/comments/afvl2w/im_scott_from_scotts_cheap_flights_my_profession"
+      article.update(body_markdown: "{% reddit #{url} %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using StackexchangeTag",
+       vcr: { cassette_name: "stackexchange_tag_stackoverflow" } do
+      article.update(body_markdown: "{% stackoverflow 57496168 %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using TweetTag",
+       vcr: { cassette_name: "twitter_client_status_extended" } do
+      article.update(body_markdown: "{% twitter 1018911886862057472 %}")
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using UserSubscriptionTag" do
+      article = create(:article, :with_user_subscription_tag_role_user, with_user_subscription_tag: true)
+
+      assert_unchanged(article)
+    end
+
+    it "does not alter the processed HTML using UserTag" do
+      article.update(body_markdown: "{% user #{article.user.username} %}")
+
+      assert_unchanged(article)
+    end
+  end
+
+  context "when the body contains uploaded images" do
+    let(:uploader) { ArticleImageUploader.new }
+    let(:static_image) do
+      Rack::Test::UploadedFile.new(
+        Rails.root.join("spec/support/fixtures/images/image1.jpeg"),
+        "image/jpeg",
+      )
+    end
+    let(:animated_image) do
+      Rack::Test::UploadedFile.new(
+        Rails.root.join("spec/support/fixtures/images/image.gif"),
+        "image/gif",
+      )
+    end
+
+    it "does not set data-animated to true with a static image" do
+      uploader.store!(static_image)
+
+      article.update(body_markdown: "![image](#{uploader.url})")
+
+      assert_has_data_animated_attribute(article, 0)
+    end
+
+    it "sets data-animated to true with an animated image" do
+      uploader.store!(animated_image)
+
+      article.update(body_markdown: "![image](#{uploader.url})")
+
+      assert_has_data_animated_attribute(article)
+    end
+
+    it "works with multiple animated images" do
+      urls = Array.new(2) do
+        uploader.store!(animated_image)
+        uploader.url
+      end
+
+      article.update(body_markdown: "![image](#{urls.first}) ![image](#{urls.second})")
+
+      assert_has_data_animated_attribute(article, urls.count)
+    end
+
+    it "works with static images mixed with animated images" do
+      urls = []
+
+      uploader.store!(static_image)
+      urls << uploader.url
+
+      uploader.store!(animated_image)
+      urls << uploader.url
+
+      article.update(body_markdown: "![image](#{urls.first}) ![image](#{urls.second})")
+
+      assert_has_data_animated_attribute(article, 1)
+    end
+  end
+
+  context "when uploaded images are stored remotely with fog" do
+    let(:image_key) { "uploads/articles/fog_image.gif" }
+    let(:image_url) { "https://test-bucket.s3.amazonaws.com/#{image_key}" }
+    let(:image_bytes) { Rails.root.join("spec/support/fixtures/images/image.gif").binread }
+
+    around do |example|
+      original_storage = ArticleImageUploader.storage
+      original_fog_credentials = ArticleImageUploader.fog_credentials
+      original_fog_directory = ArticleImageUploader.fog_directory
+
+      Fog.mock!
+      Fog::Mock.reset
+      credentials = {
+        provider: "AWS",
+        aws_access_key_id: "test-key",
+        aws_secret_access_key: "test-secret",
+        region: "us-east-1"
+      }
+      Fog::Storage.new(credentials).directories.create(key: "test-bucket")
+      Fog::Storage.new(credentials).put_object("test-bucket", image_key, image_bytes)
+
+      ArticleImageUploader.storage = :fog
+      ArticleImageUploader.fog_credentials = credentials
+      ArticleImageUploader.fog_directory = "test-bucket"
+
+      example.run
+    ensure
+      ArticleImageUploader.storage = original_storage
+      ArticleImageUploader.fog_credentials = original_fog_credentials
+      ArticleImageUploader.fog_directory = original_fog_directory
+      Fog.unmock!
+    end
+
+    it "reads the image attributes from the stored file's url" do
+      stub_request(:get, image_url).to_return(status: 200, body: image_bytes)
+      article.update_column(:processed_html, "<p><img src=\"/#{image_key}\"></p>")
+
+      assert_has_data_animated_attribute(article)
+      assert_has_data_width_height_attributes(article)
+    end
+  end
+
+  context "when the body contains remote images" do
+    let(:static_image_url) { "https://dummyimage.com/600.jpg" }
+    let(:animated_image_url) { "https://i.giphy.com/media/kHTMgZ3PeK6wJsqy2s/source.gif" }
+
+    it "does not set data-animated to true with a static image" do
+      article.update(body_markdown: "![image](#{static_image_url})")
+
+      assert_has_data_animated_attribute(article, 0)
+    end
+
+    it "sets data-animated to true with an animated image", vcr: { cassette_name: "download_animated_image" } do
+      article.update(body_markdown: "![image](#{animated_image_url})")
+
+      assert_has_data_animated_attribute(article)
+    end
+
+    it "sets width and height to true with an animated image", vcr: { cassette_name: "download_animated_image" } do
+      article.update(body_markdown: "![image](#{animated_image_url})")
+
+      assert_has_data_width_height_attributes(article)
+    end
+
+    it "sets data-animated with multiple animated images", vcr: { cassette_name: "download_animated_images_twice" } do
+      article.update(body_markdown: "![image](#{animated_image_url}) ![image](#{animated_image_url})")
+
+      assert_has_data_animated_attribute(article, 2)
+    end
+
+    it "sets data-animated with static images mixed with animated images",
+       vcr: { cassette_name: "download_animated_image" } do
+      article.update(body_markdown: "![image](#{static_image_url}) ![image](#{animated_image_url})")
+
+      assert_has_data_animated_attribute(article, 1)
+    end
+
+    it "sets width and height with multiple animated images",
+       vcr: { cassette_name: "download_animated_images_twice" } do
+      article.update(body_markdown: "![image](#{animated_image_url}) ![image](#{animated_image_url})")
+
+      assert_has_data_width_height_attributes(article, 2)
+    end
+
+    it "sets width and height with static images mixed with animated images",
+       vcr: { cassette_name: "download_mixed_images" } do
+      article.update(body_markdown: "![image](https://via.placeholder.com/350x150) ![image](#{animated_image_url})")
+
+      assert_has_data_width_height_attributes(article, 2)
+      expect(article.processed_html).to include('width="350"')
+      expect(article.processed_html).to include('height="150"')
+    end
+
+    it "strips markdown image title suffixes and skips regional S3 bucket URLs when storing images" do
+      allow(ApplicationConfig).to receive(:[]).and_call_original
+      allow(ApplicationConfig).to receive(:[]).with("AWS_BUCKET_NAME").and_return("dev-to-uploads")
+      allow(ArticleImageUploader).to receive(:resolve_public_ip).and_call_original
+      allow(ArticleImageUploader).to receive(:resolve_public_ip).with("example.com").and_return("192.0.2.10")
+      allow(ArticleImageUploader).to receive(:resolve_public_ip)
+        .with("dev-to-uploads.s3.us-east-2.amazonaws.com").and_return("192.0.2.11")
+
+      stored_file = instance_double(CarrierWave::SanitizedFile, exists?: false)
+      uploader = instance_double(
+        ArticleImageUploader,
+        upload_from_url: "https://dev-to-uploads.s3.amazonaws.com/out.png",
+        retrieve_from_store!: nil,
+        file: stored_file,
+      )
+      allow(ArticleImageUploader).to receive(:new).and_return(uploader)
+      allow(FastImage).to receive(:new).and_return(instance_double(FastImage, size: [100, 100], type: :png))
+
+      article.update(
+        body_markdown: <<~MD,
+          ![arch](https://example.com/diagram.png "Architecture Overview")
+          ![already](https://dev-to-uploads.s3.us-east-2.amazonaws.com/uploads/articles/existing.png)
+          ![private](http://127.0.0.1/secret.png)
+          ![metadata](http://169.254.169.254/latest/meta-data/iam)
+          ![relative](./local-diagram.png)
+        MD
+      )
+
+      described_class.call(article)
+
+      expect(MediaStore.pluck(:original_url)).to eq(["https://example.com/diagram.png"])
+    end
+
+    it "binds Net::HTTP#ipaddr to the validated public IP and blocks redirects to private hosts" do
+      uploader = ArticleImageUploader.new
+      allow(ArticleImageUploader).to receive(:resolve_public_ip).and_call_original
+      allow(ArticleImageUploader).to receive(:resolve_public_ip).with("cdn.example.com").and_return("192.0.2.10")
+
+      redirect_response = Net::HTTPFound.new("1.1", "302", "Found")
+      redirect_response["location"] = "http://169.254.169.254/latest/meta-data/"
+      http_double = instance_double(
+        Net::HTTP,
+        :use_ssl= => nil,
+        :open_timeout= => nil,
+        :read_timeout= => nil,
+        :ipaddr= => nil,
+      )
+      allow(Net::HTTP).to receive(:new).with("cdn.example.com", 443).and_return(http_double)
+      allow(http_double).to receive(:start).and_return(redirect_response)
+
+      expect(uploader.upload_from_url("https://cdn.example.com/image.png")).to be_nil
+      expect(http_double).to have_received(:ipaddr=).with("192.0.2.10")
+    end
+
+    it "skips malformed img src attributes without raising URI::InvalidURIError" do
+      article.update_column(:processed_html, '<p><img src="http://example.com/bad uri with spaces.png"></p>')
+
+      expect { described_class.call(article) }.not_to raise_error
+    end
+  end
+end
