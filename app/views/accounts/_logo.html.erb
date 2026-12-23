@@ -1,0 +1,32 @@
+<%# locals: (account:, size: "md", color: nil, url: account.logo_url) %>
+
+<% size_classes = {
+  "sm" => "w-6 h-6",
+  "md" => "w-9 h-9",
+  "lg" => "w-10 h-10",
+  "full" => "w-full h-full"
+} %>
+
+<% initials = {
+  variant: :text,
+  hex_color: color || account.accountable&.color,
+  text: account.name.to_s,
+  size: size,
+  rounded: true
+} %>
+
+<% if url.present? %>
+  <%# The ProviderLogo recipe: the initials sit under the image, and a logo the
+      browser cannot show (an upload whose file is gone, a dead favicon or
+      Brandfetch URL) removes itself to reveal them. %>
+  <%= tag.span class: "relative block shrink-0 #{size_classes[size]}" do %>
+    <%= render DS::FilledIcon.new(**initials, class_name: "absolute inset-0 w-full! h-full!") %>
+    <%= image_tag url,
+          class: "absolute inset-0 w-full h-full rounded-full object-contain bg-container",
+          alt: "",
+          loading: "lazy",
+          onerror: ProviderLogo::REMOVE_ON_ERROR %>
+  <% end %>
+<% else %>
+  <%= render DS::FilledIcon.new(**initials) %>
+<% end %>
